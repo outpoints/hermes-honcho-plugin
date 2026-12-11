@@ -56,9 +56,8 @@ class SDKCompatibilityTests(unittest.TestCase):
         self.config = SimpleNamespace(
             api_key=None, base_url="http://honcho.invalid", environment="local",
             enabled=True, host="fixture", workspace_id=WORKSPACE,
-            session_strategy="per-session", recall_mode="hybrid", save_messages=True,
-            write_frequency="async", peer_name="human", ai_peer="agent",
-            sessions={}, resolve_session_name=lambda **_: SESSION,
+            auto_recall=True, peer_name="human", ai_peer="agent",
+            resolve_session_name=lambda *_, **__: SESSION,
         )
         self.http = httpx.Client(transport=httpx.MockTransport(self.handle))
         self.addCleanup(self.http.close)

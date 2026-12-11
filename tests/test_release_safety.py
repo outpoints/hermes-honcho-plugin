@@ -11,7 +11,7 @@ from test_plugin_api import FakeClient, FakeConfig, FakeSession, collect, plugin
 
 def upload_with(session, config_factory=FakeConfig):
     request = plugin_api.UploadTicketRequest(
-        cwd="/work/hermes-honcho-plugin", filename="fixture.txt",
+        stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin", filename="fixture.txt",
         content_type="text/plain", size=1, source_kind="text",
     )
     ticket = {
@@ -37,7 +37,7 @@ class ReleaseSafetyTests(unittest.TestCase):
             return FakeSession.messages(session, *args, **kwargs)
         session.messages = messages
         deps = dict(config_factory=FakeConfig, client_factory=lambda _: FakeClient(session=session), session_metadata_loader=lambda _: {})
-        request = dict(cwd="/work/hermes-honcho-plugin")
+        request = dict(stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin")
         result = plugin_api._collect_messages(plugin_api.MessagesRequest(**request), **deps)
         self.assertFalse(result["ok"])
         self.assertEqual(result["items"], [])

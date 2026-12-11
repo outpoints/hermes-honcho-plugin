@@ -45,7 +45,7 @@ class ProviderLoadingTests(unittest.TestCase):
                     HonchoClientConfig=SimpleNamespace(from_global_config=lambda: config),
                     get_honcho_client=lambda supplied: client,
                 )
-                request = plugin_api.SnapshotRequest(cwd="/work/hermes-honcho-plugin")
+                request = plugin_api.SnapshotRequest(stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin")
                 with patch.object(memory, "import_provider_module", return_value=module, create=True) as resolve:
                     with patch.dict(sys.modules, {"plugins.memory.honcho.client": None}):
                         if operation == "read":
@@ -75,7 +75,7 @@ class ProviderLoadingTests(unittest.TestCase):
             HonchoClientConfig=SimpleNamespace(from_global_config=lambda: config),
             get_honcho_client=lambda supplied: client,
         )
-        request = plugin_api.SnapshotRequest(cwd="/work/hermes-honcho-plugin")
+        request = plugin_api.SnapshotRequest(stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin")
         with patch.object(memory, "import_provider_module", return_value=module, create=True) as resolve:
             with patch.dict(sys.modules, {"plugins.memory.honcho.client": None}):
                 result = plugin_api._collect_snapshot(

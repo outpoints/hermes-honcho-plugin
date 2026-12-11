@@ -178,17 +178,14 @@ class FakeConfig:
     enabled = True
     host = "hermes"
     workspace_id = "agents"
-    session_strategy = "per-directory"
-    recall_mode = "hybrid"
-    save_messages = True
-    write_frequency = "async"
+    auto_recall = True
     peer_name = "human"
     ai_peer = "hermes"
-    sessions = {}
-
-    def resolve_session_name(self, **kwargs):
-        self.resolve_args = kwargs
-        return Path(kwargs["cwd"]).name
+    def resolve_session_name(self, session_id=None):
+        # Mirrors HonchoClientConfig: one Honcho session per Hermes chat, and none without a chat id.
+        # Any chat id maps to the fixture's single Honcho session.
+        self.resolve_args = {"session_id": session_id}
+        return "hermes-honcho-plugin" if session_id else None
 
 
 class FakeClient:
@@ -301,8 +298,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["chat"]["messages"], 42)
         self.assertEqual(result["chat"]["peers"], ["hermes", "human"])
         self.assertEqual(result["chat"]["latest_peer_id"], "hermes")
-        self.assertEqual(config.resolve_args["session_id"], "stored-123")
-        self.assertEqual(config.resolve_args["cwd"], "/work/hermes-honcho-plugin")
+        self.assertEqual(config.resolve_args, {"session_id": "stored-123"})
 
     def test_response_never_returns_endpoint_credentials(self):
         result = collect(FakeConfig(), FakeClient())
@@ -367,16 +363,13 @@ class SnapshotTests(unittest.TestCase):
 
     def test_per_session_mapping_source_uses_durable_session(self):
         config = FakeConfig()
-        config.session_strategy = "per-session"
-        config.resolve_session_name = lambda **kwargs: kwargs["session_id"]
         result = collect(config, FakeClient())
 
         self.assertEqual(result["chat"]["mapping_source"], "Hermes session")
-        self.assertEqual(result["chat"]["honcho_session_id"], "stored-123")
+        self.assertEqual(result["chat"]["honcho_session_id"], "hermes-honcho-plugin")
 
-    def test_persisted_manual_title_matches_provider_resolution(self):
+    def test_title_and_cwd_do_not_change_session_mapping(self):
         config = FakeConfig()
-        config.resolve_session_name = lambda **kwargs: kwargs["session_title"]
         request = plugin_api.SnapshotRequest(
             stored_session_id="stored-123",
             cwd="/wrong/active-tile",
@@ -392,9 +385,21 @@ class SnapshotTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(result["chat"]["honcho_session_id"], "My memory session")
-        self.assertEqual(result["chat"]["mapping_source"], "explicit title")
+        self.assertEqual(result["chat"]["honcho_session_id"], "hermes-honcho-plugin")
+        self.assertEqual(result["chat"]["mapping_source"], "Hermes session")
         self.assertEqual(result["chat"]["cwd"], "/focused/project")
+
+    def test_no_session_id_leaves_chat_unmapped(self):
+        config = FakeConfig()
+        result = plugin_api._collect_snapshot(
+            plugin_api.SnapshotRequest(cwd="/work/draft"),
+            config_factory=lambda: config,
+            client_factory=lambda _: FakeClient(),
+            session_metadata_loader=lambda _: {},
+        )
+
+        self.assertIsNone(result["chat"]["honcho_session_id"])
+        self.assertEqual(result["chat"]["mapping_source"], "workspace")
 
 
 class ActivityTests(unittest.TestCase):
@@ -450,7 +455,7 @@ class SearchTests(unittest.TestCase):
             with self.subTest(client=type(client).__name__):
                 result = plugin_api._collect_search(
                     plugin_api.SearchRequest(
-                        cwd="/work/hermes-honcho-plugin", scope="honcho",
+                        stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin", scope="honcho",
                         scope_id="engineering", query="memory",
                     ),
                     config_factory=FakeConfig,
@@ -622,7 +627,7 @@ class ContextTests(unittest.TestCase):
                 )
 
         result = plugin_api._collect_context(
-            plugin_api.ContextRequest(cwd="/work/hermes-honcho-plugin"),
+            plugin_api.ContextRequest(stored_session_id="stored-123", cwd="/work/hermes-honcho-plugin"),
             config_factory=FakeConfig,
             client_factory=lambda _: FakeClient(session=ModelSession()),
             session_metadata_loader=lambda _: {},

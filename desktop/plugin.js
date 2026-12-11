@@ -3006,9 +3006,7 @@ function StatusSection() {
                   routedVia ? jsx(DetailRow, { label: 'Read through', value: `${routedVia} (active profile)`, mono: true }, 'via') : null,
                   jsx(DetailRow, { label: 'Workspace', value: config?.workspace_id, mono: true }, 'workspace'),
                   jsx(DetailRow, { label: 'Peers', value: chat?.peers?.join(', ') || null, mono: true }, 'peers'),
-                  jsx(DetailRow, { label: 'Recall mode', value: sentence(config?.recall_mode) }, 'recall'),
-                  jsx(DetailRow, { label: 'Write frequency', value: sentence(config?.write_frequency) }, 'write'),
-                  jsx(DetailRow, { label: 'Save messages', value: config ? (config.save_messages ? 'On' : 'Off') : null }, 'save')
+                  jsx(DetailRow, { label: 'Auto recall', value: config ? (config.auto_recall ? 'On' : 'Off') : null }, 'recall')
                 ]
               }, 'profile'),
               jsxs(DetailGroup, {

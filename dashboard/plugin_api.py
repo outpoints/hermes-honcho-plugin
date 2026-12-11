@@ -386,19 +386,8 @@ def _mapping_source(
     session_id: str | None,
     gateway_key: str | None,
 ) -> str:
-    if gateway_key:
-        return "gateway session"
-    if config.session_strategy == "per-session" and session_id:
-        return "Hermes session"
-    if cwd and config.sessions.get(cwd):
-        return "directory override"
-    if title and title_source not in {"derived", "llm"}:
-        return "explicit title"
-    if config.session_strategy == "per-repo":
-        return "Git repository"
-    if config.session_strategy in {"per-directory", "per-session"}:
-        return "working directory"
-    return "workspace"
+    # One Honcho session per Hermes chat, named by its Hermes session id.
+    return "Hermes session" if session_id else "workspace"
 
 
 def _load_hermes_session_metadata(session_id: str | None) -> dict[str, str]:
@@ -452,10 +441,8 @@ def _base_snapshot(request: SnapshotRequest, config: Any) -> dict[str, Any]:
             "host": config.host,
             "workspace_id": config.workspace_id,
             "endpoint": _safe_endpoint(config.base_url, config.environment),
-            "session_strategy": config.session_strategy,
-            "recall_mode": config.recall_mode,
-            "save_messages": bool(config.save_messages),
-            "write_frequency": config.write_frequency,
+            "session_strategy": "per-chat",
+            "auto_recall": bool(getattr(config, "auto_recall", True)),
             "user_peer": config.peer_name,
             "ai_peer": config.ai_peer,
             # Hermes's cap on the context it requests. None means Hermes sends
@@ -607,14 +594,8 @@ def _resolve_focused_session(
     gateway_key = _clean(request.gateway_session_key)
     # An empty draft must not inherit the serve process's cwd from the resolver.
     honcho_session_id = None
-    if any((cwd, title, session_id, gateway_key)) or config.session_strategy == "global":
-        honcho_session_id = config.resolve_session_name(
-            cwd=cwd,
-            session_title=title,
-            session_title_source=title_source,
-            session_id=session_id,
-            gateway_session_key=gateway_key,
-        )
+    if session_id:
+        honcho_session_id = config.resolve_session_name(session_id)
     result["session_id"] = honcho_session_id
     result["mapping_source"] = _mapping_source(
         config,
@@ -2795,14 +2776,8 @@ def _collect_snapshot(
     gateway_key = _clean(request.gateway_session_key)
     # An empty draft must not inherit the serve process's cwd from the resolver.
     honcho_session_id = None
-    if any((cwd, title, session_id, gateway_key)) or config.session_strategy == "global":
-        honcho_session_id = config.resolve_session_name(
-            cwd=cwd,
-            session_title=title,
-            session_title_source=title_source,
-            session_id=session_id,
-            gateway_session_key=gateway_key,
-        )
+    if session_id:
+        honcho_session_id = config.resolve_session_name(session_id)
     result["chat"]["honcho_session_id"] = honcho_session_id
     result["chat"]["cwd"] = cwd
     result["chat"]["mapping_source"] = _mapping_source(

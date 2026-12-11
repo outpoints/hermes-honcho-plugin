@@ -168,8 +168,8 @@ class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
                 db = SessionDB(home / "state.db")
                 try:
                     db.create_session("same-id", "desktop", cwd=f"/fixture/{name}")
+                    # set_session_title writes a user title, so its source is already "user".
                     db.set_session_title("same-id", f"Title for {name}")
-                    db.set_session_title_source("same-id", "user")
                 finally:
                     db.close()
 

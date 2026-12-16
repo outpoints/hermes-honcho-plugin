@@ -171,7 +171,7 @@ function plate({ number, section, headline, motto, body, artwork, figure, ui, ex
 const PLATES = {
   'gallery-memory.png': {
     number: 'I', section: 'Memory', headline: ['See what it', 'concluded'], motto: 'Quod scitur, manet.',
-    body: 'Newest conclusions from the chat’s Honcho session. Open one to see its premises and what was derived from it.',
+    body: 'Newest conclusions from the chat’s Honcho session. Open one to see the messages or premises behind it, and what was derived from it.',
     figure: 'ORBIS MEMORIAE', artwork: { key: 'memory', focus: [0.5, 0.42], at: [0.5, 0.42], zoom: 1 },
     ui: { title: 'MEMORY', file: 'provenance.png', crop: [40, 18, 1120] },
     extra: spark(842, 132, 16) + spark(1150, 560, 10)
@@ -188,7 +188,8 @@ const PLATES = {
     number: 'III', section: 'Correct', headline: ['Fix what it', 'got wrong'], motto: 'Corrige, non dele.',
     body: 'Adds one explicit fact to the session you confirmed. Nothing is deleted, and the saved text is read back.',
     figure: 'TABULAE', artwork: { key: 'correct', focus: [0.5, 0.45], at: [0.5, 0.45], zoom: 1 },
-    ui: { title: 'ADD A FACT', file: 'correction.png', crop: [296, 150, 608] },
+    // The whole dialog, title to buttons. The redesigned shell's dialog is taller.
+    ui: { title: 'ADD A FACT', file: 'correction.png', crop: [182, 93, 836] },
     extra: spark(846, 138, 16) + spark(1150, 560, 10)
   },
   'gallery-pane.png': {
@@ -209,7 +210,7 @@ const PLATES = {
   },
   'gallery-status.png': {
     number: 'VI', section: 'Status', headline: ['Know where', 'it lives'], motto: 'Ubi memoria habitat.',
-    body: 'Connection, profile, Honcho session, and background reasoning for the chat in view.',
+    body: 'Connection, profile, memory provider, Honcho session, and background reasoning for the chat in view.',
     figure: 'SPHAERA', artwork: { key: 'status', focus: [0.5, 0.42], at: [0.5, 0.42], zoom: 1 },
     ui: { title: 'STATUS', file: 'diagnostics.png', crop: [40, 18, 1120] },
     extra: spark(846, 138, 16) + spark(1150, 560, 10)

@@ -41,18 +41,21 @@ const messages = [
   ['demo-assistant', 'Understood. I’ll mark the three **morning-length routes** first and move the ridge traverse to a later section.', 15, '10:28'],
 ].map(([peer_id, content, day, time], index) => ({ id: `demo-message-${index + 1}`, session_id: sessionId, peer_id, content, created_at: at(day, time), token_count: Math.ceil(content.length / 4), metadata: { source: 'synthetic-demo' } }))
 
-const conclusion = (id, content, { level = 'explicit', session = sessionId, day = 15, time = '10:30', parents = [], derived = 1 } = {}) => ({
+// Honcho 3.5 records the messages an explicit conclusion came from. Derived
+// levels cite premises instead, and older explicit records cite nothing.
+const conclusion = (id, content, { level = 'explicit', session = sessionId, day = 15, time = '10:30', parents = [], derived = 1, cited = null } = {}) => ({
   id: `demo-conclusion-${id}`, content, observer_id: 'demo-assistant', observed_id: 'demo-user',
   source_session_id: session, belongs_to_current_session: session === sessionId, level,
   created_at: at(day, time), source_ids: parents.map(parent => `demo-conclusion-${parent}`), times_derived: derived,
+  source_message_ids: cited && cited.map(index => `demo-message-${index}`), source_message_ids_truncated: false,
 })
 // Honcho lists conclusions newest first, so the fixture does too.
 const conclusions = [
   conclusion(3, 'Morning-length routes that need no specialist equipment are the current planning priority.', { level: 'deductive', time: '10:29', parents: [5, 1] }),
   conclusion(4, 'Wants each route to end with a short packing checklist.', { level: 'deductive', time: '10:16', parents: [1] }),
-  conclusion(2, 'Uses kilometers for every distance and a fixed distance, terrain, and seasonal-notes format.', { time: '10:12', derived: 2 }),
-  conclusion(1, 'Prefers concise route overviews, with detailed observations kept in a separate section.', { time: '10:04', derived: 3 }),
-  conclusion(5, 'Plans to publish the coastal section before the woodland section.', { day: 14, time: '16:40' }),
+  conclusion(2, 'Uses kilometers for every distance and a fixed distance, terrain, and seasonal-notes format.', { time: '10:12', derived: 2, cited: [3, 2] }),
+  conclusion(1, 'Prefers concise route overviews, with detailed observations kept in a separate section.', { time: '10:04', derived: 3, cited: [3] }),
+  conclusion(5, 'Plans to publish the coastal section before the woodland section.', { day: 14, time: '16:40', cited: [1] }),
   conclusion(6, 'Tends to ask for tide and wind notes on any coastal route.', { level: 'inductive', session: otherSession, day: 12, parents: [5, 7], derived: 4 }),
   conclusion(8, 'Practical rest stops matter more to this group than scenic detours.', { level: 'deductive', session: otherSession, day: 11, time: '11:05', parents: [7] }),
   conclusion(7, 'Is writing the guide for a small walking group, not for experienced hikers.', { session: otherSession, day: 11, time: '10:50' }),
@@ -129,7 +132,7 @@ const copyText = [
 const instruction = (module, source, text) => ({ module, source, text, text_truncated: false, off: false })
 const sharedInstruction = 'Write about demo-user in plain English. Use kilometers, and name the route when a fact is about one route.'
 const instructions = {
-  capabilities: { instructions: true }, reason: null, server_version: '3.3.0', configured: true,
+  capabilities: { instructions: true }, reason: null, server_version: '3.8.0', configured: true,
   shared: instruction(null, 'workspace.shared', sharedInstruction),
   agents: [
     instruction('reasoning', 'workspace.shared', sharedInstruction),
@@ -159,11 +162,11 @@ const answer = `Use kilometers. Keep each route overview short, put detailed obs
 The ridge traverse is still deferred to a later section.`
 
 export const fixtures = {
-  '/snapshot': { ...base, latency_ms: 38, config: { workspace_id: 'demo-workspace', endpoint: 'https://honcho.example.com', user_peer: 'demo-user', ai_peer: 'demo-assistant', session_strategy: 'per-repo', recall_mode: 'hybrid', write_frequency: 'async', save_messages: true, context_tokens: null }, chat: { found: true, hermes_session_id: 'demo-conversation', honcho_session_id: sessionId, messages: messages.length, peers: ['demo-user', 'demo-assistant'], queue: sessionQueue, mapping_source: 'repository', cwd: '/demo/field-guide', latest_message_at: messages.at(-1).created_at, latest_peer_id: 'demo-assistant' }, queue: workspaceQueue, totals: { conclusions: conclusions.length } },
-  '/messages': { ...base, items: [...messages].reverse(), total: messages.length, page: 1, pages: 1 },
+  '/snapshot': { ...base, latency_ms: 38, config: { workspace_id: 'demo-workspace', endpoint: 'https://honcho.example.com', user_peer: 'demo-user', ai_peer: 'demo-assistant', provider_version: '1.2.0', session_mapping: 'strategy', session_strategy: 'per-repo', recall_mode: 'hybrid', write_frequency: 'async', save_messages: true, auto_recall: null, recall_level: null, recall_cadence: null, memory_observer: 'demo-assistant', memory_observed: 'demo-user', memory_view: 'agent', context_tokens: null }, chat: { found: true, hermes_session_id: 'demo-conversation', honcho_session_id: sessionId, messages: messages.length, messages_kind: 'exact', peers: ['demo-user', 'demo-assistant'], queue: sessionQueue, mapping_source: 'repository', cwd: '/demo/field-guide', latest_message_at: messages.at(-1).created_at, latest_peer_id: 'demo-assistant' }, queue: workspaceQueue, totals: { conclusions: conclusions.length }, total_kinds: { sessions: null, peers: null, conclusions: 'exact' } },
+  '/messages': { ...base, items: [...messages].reverse(), total: messages.length, total_kind: 'exact', page: 1, pages: 1 },
   '/context': { ...base, session: { summary, messages, token_count: null }, stored_summaries: storedSummaries, session_representation: representation, peer_context: peerContext, peer_card: peerCard, layers: { peer_card: true, conclusions: true, summaries: true, messages: true }, copy_text: copyText, preview: copyText, character_count: copyText.length, token_estimate: Math.ceil(copyText.length / 4), token_budget: 2048, scope_explanation: 'Session layers come from this demonstration session. The peer card covers the whole workspace.' },
   '/scopes': { ...base, items: [], capabilities: { scope_search: false } },
-  '/activity': { ...base, session_queue: sessionQueue, workspace_queue: workspaceQueue, sdk_version: '2.5.1', capability_note: 'Detailed reasoning traces are not exposed by this SDK.' },
+  '/activity': { ...base, session_queue: sessionQueue, workspace_queue: workspaceQueue, sdk_version: '2.11.0', capability_note: 'Detailed reasoning traces are not exposed by this SDK.' },
   '/instructions': { ...base, session_id: sessionId, workspace_id: 'demo-workspace', ...instructions },
 }
 
@@ -180,7 +183,7 @@ const settingsPeer = (id, role, observeMe, observeOthers) => ({
   effective_observe_others: observeOthers === true, observe_others_source: observeOthers === null ? 'unset' : 'session',
 })
 const sessionSettings = {
-  ...base, session_id: sessionId, workspace_id: 'demo-workspace', server_version: '3.5.0', revision: '5e'.repeat(32),
+  ...base, session_id: sessionId, workspace_id: 'demo-workspace', server_version: '3.8.0', revision: '5e'.repeat(32),
   capabilities: { learning: true, observation: true }, reasons: {}, user_peer: 'demo-user', ai_peer: 'demo-assistant',
   learning: [learningRow('reasoning', 'inherit'), learningRow('summary', 'inherit', true), learningRow('dream', 'off'), learningRow('peer_card', 'inherit')],
   peers: [settingsPeer('demo-user', 'user', true, true), settingsPeer('demo-assistant', 'ai', true, true)],
@@ -231,7 +234,7 @@ export async function fixtureTransport(path, options = {}) {
   if (endpoint === '/capabilities') return { ...base, capabilities: { conclusion_search: true, conclusion_detail: true, ask: true, correction: true, ask_evidence: true }, reasons: {} }
   if (endpoint === '/conclusions') {
     const items = body.scope === 'all' ? conclusions : current
-    return { ...base, items, total: items.length, page: 1, pages: 1, observer_id: 'demo-assistant', observed_id: 'demo-user' }
+    return { ...base, items, total: items.length, total_kind: 'exact', page: 1, pages: 1, observer_id: 'demo-assistant', observed_id: 'demo-user' }
   }
   if (endpoint === '/conclusion-search') {
     const pool = body.scope === 'all' ? conclusions : current
@@ -240,7 +243,8 @@ export async function fixtureTransport(path, options = {}) {
   }
   if (endpoint === '/conclusion-detail') {
     const item = conclusions.find(candidate => candidate.id === body.conclusion_id)
-    return { ...base, item: item || null, parents: conclusions.filter(parent => item?.source_ids.includes(parent.id)), derived: conclusions.filter(child => child.source_ids.includes(body.conclusion_id)), capabilities: { parents: true, derived: true }, truncated: false }
+    const cited = (item?.source_message_ids || []).map(id => messages.find(message => message.id === id)).filter(Boolean)
+    return { ...base, item: item || null, parents: conclusions.filter(parent => item?.source_ids.includes(parent.id)), derived: conclusions.filter(child => child.source_ids.includes(body.conclusion_id)), cited_messages: cited, capabilities: { parents: true, derived: true, citations: true }, truncated: false, citations_truncated: false }
   }
   if (endpoint === '/search') {
     const query = (body.query || '').toLowerCase().replace(/s$/, '')

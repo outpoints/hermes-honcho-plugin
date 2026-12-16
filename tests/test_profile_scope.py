@@ -25,11 +25,32 @@ from test_plugin_api import FakeClient, FakePage, plugin_api
 
 
 class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         # Discover the installed provider before entering the synthetic homes.
         # Catalog providers no longer have a plugins.memory.honcho.client import.
-        honcho_client = plugin_api._honcho_client_module()
-        provider_dir = Path(honcho_client.__file__).parent
+        # HONCHO_PROVIDER_DIR runs the suite against another provider checkout
+        # (for example hermes-plugin-honcho 1.3.0 while 1.2.0 is installed).
+        # Hermes caches the provider package by name, so load it once through
+        # a home that lives as long as the class.
+        override = os.environ.get("HONCHO_PROVIDER_DIR")
+        if not override:
+            cls.honcho_client = plugin_api._honcho_client_module()
+            cls.provider_dir = Path(cls.honcho_client.__file__).parent
+            return
+        cls.provider_dir = Path(override)
+        cls.provider_home = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.provider_home.cleanup)
+        home = Path(cls.provider_home.name)
+        (home / "plugins").mkdir()
+        (home / "plugins" / "honcho").symlink_to(cls.provider_dir, target_is_directory=True)
+        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+            cls.honcho_client = plugin_api._honcho_client_module()
+        if Path(cls.honcho_client.__file__).parent.resolve() != cls.provider_dir.resolve():
+            raise RuntimeError(f"Loaded {cls.honcho_client.__file__}, not the provider in HONCHO_PROVIDER_DIR.")
+
+    def setUp(self):
+        provider_dir = self.provider_dir
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / ".hermes"
@@ -59,6 +80,7 @@ class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
         from tui_gateway import launch_profile_policy
         self.secrets = secret_scope
+        honcho_client = self.honcho_client
         self.enterContext(patch.object(secret_scope, "_MULTIPLEX_ACTIVE", True))
         self.enterContext(patch.object(launch_profile_policy, "_snapshot", dict(os.environ)))
         token = secret_scope.set_secret_scope(None)
@@ -101,6 +123,10 @@ class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
         # Prove that the guard is active before dispatch, not just an empty config.
         with self.assertRaises(self.secrets.UnscopedSecretError):
             self.honcho.HonchoClientConfig.from_global_config()
+        # hermes-plugin-honcho 1.3.0 dropped the session strategy (schema 2).
+        per_chat = not hasattr(self.honcho.HonchoClientConfig, "session_strategy")
+        manifest = (self.provider_dir / "plugin.yaml").read_text().splitlines()
+        version = next(line.split(":", 1)[1].strip() for line in manifest if line.startswith("version:"))
         for name in ("default", "research", "default"):
             response = await self.post(name)
             self.assertEqual(response.status_code, 200)
@@ -108,12 +134,40 @@ class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["config"]["workspace_id"], f"workspace-{name}")
             self.assertEqual(result["config"]["ai_peer"], f"agent-{name}")
+            self.assertEqual(result["config"]["provider_version"], version)
+            self.assertEqual(result["config"]["session_mapping"], "per-chat" if per_chat else "strategy")
+            self.assertEqual(result["config"]["session_strategy"], None if per_chat else "per-session")
+            self.assertEqual(
+                (result["config"]["memory_observer"], result["config"]["memory_observed"]),
+                (f"user-{name}" if per_chat else f"agent-{name}", f"user-{name}"),
+            )
             self.assertEqual(result["profile"], name)
             self.assertIsNone(result["chat"]["honcho_session_id"])
             self.assertIsNone(result["chat"]["found"])
             self.assertNotIn("fixture-", response.text)
             self.assertIsNone(self.secrets.current_secret_scope())
         self.assertEqual(self.seen, ["default", "research", "default"])
+
+    async def test_saved_chat_resolves_with_the_real_provider_config(self):
+        # Issue #2: provider 1.3.0's config has no session strategy and its
+        # resolver takes only the session id. Both generations name a saved
+        # chat's session from its Hermes session id here.
+        session = SimpleNamespace(id="same-id", peers=lambda: [])
+
+        def factory(config):
+            client = self.client_factory(config)
+            client.sessions = lambda filters=None, page=1, size=50: FakePage([session] if filters else [], total=1 if filters else 0)
+            return client
+
+        with patch.object(self.honcho, "get_honcho_client", factory):
+            for name in self.homes:
+                response = await self.post(name, {"profile": name, "stored_session_id": "same-id"})
+                result = response.json()
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["chat"]["honcho_session_id"], "same-id")
+                self.assertTrue(result["chat"]["found"])
+                self.assertEqual(result["chat"]["mapping_source"], "Hermes session")
+                self.assertFalse([error for error in result["errors"] if error["scope"] == "session_name"], result["errors"])
 
     async def test_body_cannot_select_or_mislabel_the_backend_profile(self):
         for route, body in (
@@ -169,7 +223,10 @@ class ProfileScopeTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     db.create_session("same-id", "desktop", cwd=f"/fixture/{name}")
                     db.set_session_title("same-id", f"Title for {name}")
-                    db.set_session_title_source("same-id", "user")
+                    # Hermes 1.0 records a set title as the user's; older
+                    # stores need the source written separately.
+                    if hasattr(db, "set_session_title_source"):
+                        db.set_session_title_source("same-id", "user")
                 finally:
                     db.close()
 

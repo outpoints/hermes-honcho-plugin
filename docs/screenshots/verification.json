@@ -1,7 +1,7 @@
 {
   "synthetic": true,
-  "host_commit": "2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19",
-  "plugin_sha256": "0bc84c41fcc51478dd38133162d9be8b381fd3eb227f8f44689a6397814bb835",
+  "host_commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+  "plugin_sha256": "16e982248d6fa23caebfa1010831ee69718b58fcd2739b6983d28476921b8465",
   "captures": [
     {
       "file": "memory-dark.png",
@@ -10,6 +10,11 @@
     },
     {
       "file": "provenance.png",
+      "width": 2400,
+      "height": 1600
+    },
+    {
+      "file": "provenance-citations.png",
       "width": 2400,
       "height": 1600
     },
@@ -173,6 +178,11 @@
       "height": 1600
     },
     {
+      "file": "status-provider-1.3.png",
+      "width": 2400,
+      "height": 1600
+    },
+    {
       "file": "draft.png",
       "width": 2400,
       "height": 1600
@@ -190,6 +200,10 @@
     },
     {
       "name": "provenance",
+      "violations": []
+    },
+    {
+      "name": "provenance-citations",
       "violations": []
     },
     {
@@ -269,6 +283,10 @@
       "violations": []
     },
     {
+      "name": "status-provider-1.3",
+      "violations": []
+    },
+    {
       "name": "draft",
       "violations": []
     },
@@ -305,7 +323,9 @@
     "session settings save once on a double click and read back as verified",
     "session settings on the narrow pane and in light theme",
     "discarding settings changes writes nothing",
-    "settings locked on servers before 3.0.0"
+    "settings locked on servers before 3.0.0",
+    "Honcho provider 1.3.0 status, context and settings notes",
+    "cited messages of an explicit conclusion"
   ],
   "skipped": {
     "steps": [
@@ -315,7 +335,7 @@
       "portalled menu preserves inspection target",
       "host sidebar navigation preserves inspection target without reading host markup"
     ],
-    "reason": "On this host build these steps time out at HEAD before this release too: changing host focus after an in-plugin click does not reach the plugin in the isolated harness. They capture no images. Not yet diagnosed.",
+    "reason": "Left out with SCREENSHOT_SKIP_FOCUS_STEPS=1: on this host build, changing host focus right after an in-plugin click does not reach the plugin in the isolated harness, so these steps time out. They capture no images. Not yet diagnosed.",
     "last_passed_host_commit": "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
   }
 }

@@ -1,5 +1,88 @@
 # Release verification
 
+## 0.7.0, 2026-12-16
+
+Supports Hermes's Honcho provider 1.3.0 and 1.3.1 (issue #2) and Honcho 3.5.0 through
+3.8.0. See [compatibility](compatibility.md#070-honcho-provider-130-honcho-350-through-380-sdk-280-through-2110)
+for the change-by-change impact.
+
+### Changes
+
+- Works with provider 1.3.0's schema-2 config: no session strategy, and a
+  session-name resolver that takes only the Hermes session ID. The backend
+  detects the provider from the config object and sends the resolver only the
+  arguments it accepts. Profiles on 1.2.0 behave as before.
+- Memory, Ask, corrections, search and Context follow the provider's own view
+  of the user: the agent peer's on 1.2.0, the user's own on 1.3.0.
+- Status shows the provider version and each generation's own settings.
+  Context and Settings say what provider 1.3.0 does differently.
+- Honcho 3.5 citations: the conclusion inspector shows the messages an
+  explicit conclusion came from (SDK 2.8+).
+- Honcho 3.6 and 3.8 list totals: counts read `100,000+`, `≈N` or `≤N` when
+  the server says the total is a bound or an estimate.
+- Message search never repeats a slow search and explains Honcho 3.7's 504.
+- Design: no new styles or components. Status gains "Memory provider" and
+  "Memory view" rows. On provider 1.3.0, "Mapped by" says one session per chat
+  and the provider's settings replace the 1.2.0 rows. An explicit conclusion
+  shows its cited messages, and the empty Premises list under them is gone.
+- Screenshots and the six catalog gallery plates were regenerated. They now
+  show the redesigned ("portal") shell, which Hermes Desktop uses by default,
+  and fixtures that answer like the 0.7.0 backend. Two captures are new:
+  cited messages and Status on provider 1.3.0. The correction plate's crop
+  fits the taller portal dialog. The banner is unchanged.
+- A conclusion with no Honcho session (one written straight to the API) no
+  longer reads "Other session" in the list.
+- The screenshot harness runs against current Desktop builds and can record
+  the three host-focus steps as skipped (`SCREENSHOT_SKIP_FOCUS_STEPS=1`).
+- `scripts/check.sh` finds the Hermes runtime inside the Hermes Agent app,
+  whose `hermes` launcher has no `--print-runtime-command`.
+
+### Verification
+
+- `./scripts/check.sh`: 101 JavaScript and 150 Python tests pass, on a
+  managed install and on the Hermes Agent app's bundled runtime (Hermes 1.0.5).
+- The Python suite passes under every `honcho-ai` release from 2.2.0 to
+  2.11.0, and the profile suite against providers 1.1.0, 1.2.0, 1.3.0
+  (plastic-labs/honcho `b36280b`) and 1.3.1 (`0be37c2`). The 1.3.0 run fails
+  on the 0.6.0 backend with the issue's error.
+- Five deliberate breakages (resolver keyword filter, memory relationship,
+  search retries, total kinds, citation server gate) were each caught.
+- Read-only live run against a Honcho 3.8.0 server: the backend router mounted
+  in a fresh Hermes process, every read endpoint sent for the latest chat of
+  five real profiles running providers 1.0.0, 1.1.0 and 1.2.0, on SDK 2.5.1 and
+  2.11.0. A guard on the SDK transport allowed only reads, and no other request
+  was attempted. Every endpoint returned `connected`, apart from one chat with
+  no Honcho session yet (`session_missing`) and one inductive conclusion whose
+  premise lies outside the memory view (`partial`). The 0.6.0 backend returns
+  the same two results for the same chats. With 2.11.0 an explicit
+  conclusion's cited message loaded in every profile that had one.
+- After the default profile moved to provider 1.3.1, the same run on the
+  Hermes Agent app's own runtime (Hermes 1.0.5, SDK 2.11.0): every endpoint
+  `connected` for that profile, with one session per chat, the user's own
+  view and cited messages. A chat from before the upgrade reads
+  `session_missing`, because 1.3.1 names sessions from the chat ID. The other
+  four profiles returned the same results as above.
+- Live Desktop, after a gateway restart: the side pane for a default-profile
+  chat on provider 1.3.1 showed Memory (the user's own view, with exact totals
+  for this session and all sessions), Status ("honcho 1.3.1", one session per
+  chat, automatic recall, "No problems found"), and an explicit conclusion
+  with its two cited messages and no Premises list.
+- `hermes plugins validate .` passes. Its private-import warning is unchanged
+  from 0.6.0. `check-ui-surface.mjs` against host `2e0157dd93`: 0 missing
+  classes.
+- Gallery capture against host `2e0157dd93` in the portal shell: 38 captures,
+  25 axe checks with 0 violations, no browser errors or outside requests. The
+  same run in the classic shell also passed and matched the 0.6.0 images
+  except for the new Status rows and the host's own empty-state change.
+- The rebuilt catalog plates were checked for caption fit and crop. The
+  upstream catalog validator accepts the updated entry template (scratch SHA
+  substitution, schema only).
+
+### Not verified
+
+- A live Desktop click-through on a profile other than the default. Those
+  profiles were checked through the backend run above.
+
 ## 0.6.0, 2026-11-11
 
 Adds session settings: what Honcho learns from new messages in the focused

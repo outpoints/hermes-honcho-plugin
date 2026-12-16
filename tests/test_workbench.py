@@ -32,14 +32,14 @@ class WorkbenchTests(unittest.TestCase):
         if path == '/openapi.json':
             return httpx.Response(200, json={'info': {'version': '3.2.1'}})
         if path == f'{ROOT}/conclusions/query':
-            self.assertEqual(body['filters']['observer_id'], 'agent')
+            self.assertEqual(body['filters']['observer_id'], self.fixture.observer)
             self.assertEqual(body['filters']['observed_id'], 'human')
             item = dict(self.fixture.conclusion)
             if self.bad_pair:
                 item['observed_id'] = 'other'
             return httpx.Response(200, json=[item])
         if path == f'{ROOT}/conclusions/list' and body.get('filters', {}).get('id'):
-            self.assertEqual(body['filters']['observer_id'], 'agent')
+            self.assertEqual(body['filters']['observer_id'], self.fixture.observer)
             self.assertEqual(body['filters']['observed_id'], 'human')
             items = [] if self.fail_readback else [r for r in self.records.values() if r['id'] == body['filters']['id']]
             return httpx.Response(200, json={'items': items, 'total': len(items), 'page': 1, 'size': 1, 'pages': 1})
@@ -56,7 +56,7 @@ class WorkbenchTests(unittest.TestCase):
             item = {**body['conclusions'][0], 'id': 'new-correction', 'level': 'explicit', 'created_at': STAMP}
             self.records[item['id']] = item
             return httpx.Response(200, json=[item])
-        if path == f'{ROOT}/peers/agent/chat':
+        if path == f'{ROOT}/peers/{self.fixture.observer}/chat':
             if self.fail_chat:
                 return httpx.Response(503, json={'message': 'synthetic reasoning failure'})
             return httpx.Response(200, json={'content': 'Synthetic answer.', 'evidence': self.evidence if body.get('include_evidence') else None})
@@ -224,6 +224,28 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(self.collect('correction', ticket=ticket, cwd='/other')['state'], 'ticket_mismatch')
         self.assertEqual(self.collect('correction', ticket=ticket)['state'], 'ticket_expired')
         self.assertFalse(any(path == f'{ROOT}/conclusions' for _, path, _ in self.extra_calls))
+
+    def test_per_chat_provider_asks_and_corrects_the_users_own_view(self):
+        # hermes-plugin-honcho 1.3.0: every peer observes only itself.
+        self.fixture.use_per_chat_provider()
+        self.fixture.conclusion = {**self.fixture.conclusion, 'observer_id': 'human'}
+        self.records = {self.fixture.conclusion['id']: self.fixture.conclusion}
+        answer = self.collect('ask', query='What do we know?', scope='session', reasoning_level='low')
+        self.assertTrue(answer['ok'], answer)
+        self.assertEqual(answer['target']['observer_id'], 'human')
+        self.assertTrue(answer['scope_explanation'].startswith("The user's own memory"))
+        chat = next((path, body) for _, path, body in self.extra_calls if path.endswith('/chat'))
+        self.assertEqual(chat[0], f'{ROOT}/peers/human/chat')
+        self.assertEqual(chat[1]['target'], 'human')
+        ticket = self.collect('correction_ticket', content='Use concise answers.')
+        self.assertTrue(ticket['ok'], ticket)
+        result = self.collect('correction', ticket=ticket['ticket'])
+        self.assertTrue(result['verified'], result)
+        self.assertEqual((result['item']['observer_id'], result['item']['observed_id']), ('human', 'human'))
+
+    def test_agent_view_explanation_stays_for_older_providers(self):
+        answer = self.collect('ask', query='What do we know?')
+        self.assertTrue(answer['scope_explanation'].startswith("The configured agent's memory of the user"))
 
     def test_new_request_models_reject_malformed_and_extra_input(self):
         for cls, values in [

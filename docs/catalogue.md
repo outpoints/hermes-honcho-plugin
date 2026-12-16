@@ -11,7 +11,7 @@ It does not verify unpublished image URLs.
 ## What is prepared
 
 - Matching plugin manifest, dashboard manifest, backend and entry version:
-  **0.6.0**. A contract test keeps all four in agreement.
+  **0.7.0**. A contract test keeps all four in agreement.
 - `requires_hermes: ">=0.21.4"`, a SemVer floor derived from the host APIs the
   plugin uses. See [compatibility.md](compatibility.md).
 - SDK-only runtime ESM and host-owned authenticated transport. No self-updater,
@@ -56,8 +56,9 @@ test results.
 
 Adds `hermes-honcho-plugin`, a Hermes Desktop workbench for the Honcho memory
 behind the focused chat. It lists the session's conclusions newest first,
-traces premises and derived conclusions, searches messages, asks scoped
-questions, and adds confirmed corrections or source files.
+traces the messages and premises behind each one and what was derived from it,
+searches messages, asks scoped questions, and adds confirmed corrections or
+source files. It works with Hermes's Honcho provider 1.2.0 and 1.3.0.
 
 Disclosure:
 

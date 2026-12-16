@@ -41,6 +41,17 @@ class SDKCompatibilityTests(unittest.TestCase):
         self.include_uid = True
         self.workspace_config = {}
         self.session_config = {}
+        # Fields newer servers add to records and pages (Honcho 3.5 to 3.8).
+        self.workspace_extras = {}
+        self.session_extras = {}
+        self.page_extras = {}
+        self.conclusion_page_total = None
+        # Whose view of the user the provider reads: the AI peer's (provider
+        # 1.2.0 and older) or the user's own (1.3.0 and newer).
+        self.observer = "agent"
+        self.cited_messages = {}
+        self.openapi_schemas = None
+        self.scope_extras = {}
         self.summaries = {"short_summary": None, "long_summary": None}
         self.message = {
             "id": "message-fixture", "content": "Synthetic fixture content.",
@@ -79,18 +90,18 @@ class SDKCompatibilityTests(unittest.TestCase):
         def response(value):
             return httpx.Response(200, json=value)
 
-        def page(items):
-            return response({"items": items, "total": len(items), "page": int(request.url.params.get("page", 1)), "size": int(request.url.params.get("size", 25)), "pages": 1 if items else 0})
+        def page(items, total=None):
+            return response({"items": items, "total": len(items) if total is None else total, "page": int(request.url.params.get("page", 1)), "size": int(request.url.params.get("size", 25)), "pages": 1 if items else 0, **self.page_extras})
 
         if (request.method, path) == ("POST", "/v3/workspaces/list"):
             self.assertEqual(body, {"filters": {"id": WORKSPACE}})
-            return page([self.record({"id": WORKSPACE, "created_at": STAMP, "metadata": {}, "configuration": self.workspace_config})] if self.workspace_exists else [])
+            return page([self.record({"id": WORKSPACE, "created_at": STAMP, "metadata": {}, "configuration": self.workspace_config, **self.workspace_extras})] if self.workspace_exists else [])
         if (request.method, path) == ("POST", f"{ROOT}/sessions/list"):
             if body and body.get("filters"):
                 self.assertEqual(body["filters"], {"id": SESSION})
-            return page([self.record({"id": SESSION, "workspace_id": WORKSPACE, "is_active": True, "created_at": STAMP, "metadata": {}, "configuration": self.session_config})] if self.session_exists else [])
+            return page([self.record({"id": SESSION, "workspace_id": WORKSPACE, "is_active": True, "created_at": STAMP, "metadata": {}, "configuration": self.session_config, **self.session_extras})] if self.session_exists else [])
         if (request.method, path) == ("GET", "/openapi.json"):
-            return response({"openapi": "3.1.0", "info": {"title": "Honcho API", "version": self.server_version}})
+            return response({"openapi": "3.1.0", "info": {"title": "Honcho API", "version": self.server_version}, **({"components": {"schemas": self.openapi_schemas}} if self.openapi_schemas else {})})
         if (request.method, path) == ("GET", f"{SESSION_ROOT}/summaries"):
             return response({"id": SESSION, **self.summaries})
         peers = [self.record({"id": name, "workspace_id": WORKSPACE, "created_at": STAMP}) for name in ("human", "agent")]
@@ -102,14 +113,18 @@ class SDKCompatibilityTests(unittest.TestCase):
         if (request.method, path) == ("GET", f"{ROOT}/queue/status"):
             return response({"total_work_units": 9, "completed_work_units": 5, "in_progress_work_units": 1, "pending_work_units": 3})
         if (request.method, path) == ("POST", f"{ROOT}/conclusions/list"):
-            self.assertEqual(body["filters"]["observer_id"], "agent")
+            self.assertEqual(body["filters"]["observer_id"], self.observer)
             self.assertEqual(body["filters"]["observed_id"], "human")
             # Honcho's default is newest first. reverse=true would show the oldest.
             self.assertNotEqual(request.url.params.get("reverse"), "true")
-            return page([self.conclusion])
+            return page([self.conclusion], self.conclusion_page_total)
         if (request.method, path) == ("GET", f"{SESSION_ROOT}/context"):
             self.assertEqual(request.url.params["peer_target"], "human")
-            self.assertEqual(request.url.params["peer_perspective"], "agent")
+            if self.observer == "human":
+                # The user's own view: no perspective, as Honcho reads it.
+                self.assertNotIn("peer_perspective", request.url.params)
+            else:
+                self.assertEqual(request.url.params["peer_perspective"], self.observer)
             self.assertEqual(request.url.params["tokens"], "2048")
             if "limit_to_session" in inspect.signature(Session.context).parameters:
                 self.assertEqual(request.url.params["limit_to_session"], "true")
@@ -118,9 +133,11 @@ class SDKCompatibilityTests(unittest.TestCase):
                 "summary": {"content": "Synthetic summary.", "message_id": self.message["id"], "summary_type": "short", "created_at": STAMP, "token_count": 3},
                 "peer_representation": "Synthetic session context.", "peer_card": None,
             })
-        if (request.method, path) == ("GET", f"{ROOT}/peers/agent/context"):
-            return response({"peer_id": "agent", "target_id": "human", "representation": "Synthetic workspace context.", "peer_card": None})
-        if (request.method, path) == ("POST", f"{ROOT}/peers/agent/representation"):
+        if (request.method, path) == ("GET", f"{ROOT}/peers/{self.observer}/context"):
+            return response({"peer_id": self.observer, "target_id": "human", "representation": "Synthetic workspace context.", "peer_card": None})
+        if request.method == "GET" and path.startswith(f"{SESSION_ROOT}/messages/") and path.rsplit("/", 1)[1] in self.cited_messages:
+            return response(self.cited_messages[path.rsplit("/", 1)[1]])
+        if (request.method, path) == ("POST", f"{ROOT}/peers/{self.observer}/representation"):
             self.assertEqual(body["session_id"], SESSION)
             self.assertEqual(body["target"], "human")
             return response({"representation": "Synthetic scoped representation."})
@@ -131,7 +148,7 @@ class SDKCompatibilityTests(unittest.TestCase):
             self.assertEqual(body["limit"], 7)
             return response([self.message])
         if (request.method, path) == ("POST", f"{ROOT}/scopes/list"):
-            return page([{"id": "engineering", "metadata": {}, "created_at": STAMP}])
+            return page([{"id": "engineering", "metadata": {}, "created_at": STAMP, **self.scope_extras}])
         if (request.method, path) == ("GET", f"{ROOT}/scopes/engineering"):
             return response({"id": "engineering", "metadata": {}, "created_at": STAMP})
         if self.upload_enabled and (request.method, path) == ("POST", f"{SESSION_ROOT}/messages/upload"):
@@ -389,6 +406,184 @@ class SDKCompatibilityTests(unittest.TestCase):
         self.assertEqual(result["created_count"], 2)
         self.assertEqual([item["id"] for item in result["created"]], ["message-fixture", "message-second"])
         self.assertEqual([call[1] for call in self.calls[-2:]], [f"{SESSION_ROOT}/messages/message-fixture", f"{SESSION_ROOT}/messages/message-second"])
+
+    # ── Honcho 3.5 to 3.8 ──────────────────────────────────────────────────
+
+    def use_honcho_38_shapes(self):
+        """Fields Honcho 3.5 to 3.8 add to records and pages."""
+        self.server_version = "3.8.0"
+        # 3.8 `organizer` (experimental) beside 3.3 instruction sections.
+        self.workspace_config = {**self.WORKSPACE_33, "organizer": {"model_enabled": False, "apply": False}}
+        self.session_config = self.SESSION_33
+        self.workspace_extras = {"auto": False}  # 3.7
+        self.session_extras = {"scopes": ["hermes-honcho-plugin", "fixture-host"]}  # 3.5 include_scopes
+        self.scope_extras = {"session_count": 3}  # 3.5 include_session_count
+        self.page_extras = {"total_kind": "exact", "next_cursor": None}  # 3.8
+        self.conclusion = {**self.conclusion, "source_message_ids": None}  # 3.5
+
+    def test_every_read_accepts_honcho_35_to_38_record_shapes(self):
+        self.use_honcho_38_shapes()
+        for name, kwargs in (("snapshot", {}), ("messages", {}), ("conclusions", {}), ("context", {}), ("activity", {}), ("scopes", {}), ("search", {"scope": "session", "query": "fixture", "limit": 7})):
+            with self.subTest(collector=name):
+                if name == "scopes" and not hasattr(Honcho, "scopes"):
+                    continue
+                result = self.collect(name, **kwargs)
+                self.assertEqual(result["errors"], [], name)
+                self.assertTrue(result["ok"], name)
+        instructions = self.collect_instructions()
+        self.assertEqual(instructions["errors"], [])
+        self.assertTrue(instructions["configured"])
+        self.assertFalse(any(method == "POST" and path in (f"{ROOT}/sessions", "/v3/workspaces") for method, path, *_ in self.calls))
+
+    def test_list_totals_say_how_to_read_them(self):
+        cases = (
+            ({"total_kind": "estimate"}, 950_040, "estimate"),  # 3.8 background count
+            ({"total_kind": "at_least"}, 151, "at_least"),      # 3.8 later page
+            ({"total_kind": "at_most"}, 40, "at_most"),
+            ({}, 100_001, "at_least"),                          # 3.6/3.7 cap, no kind
+            ({}, 14, "exact"),                                  # before 3.8
+            ({"total_kind": "invented"}, 14, "exact"),
+        )
+        for extras, total, kind in cases:
+            with self.subTest(extras=extras, total=total):
+                self.page_extras, self.conclusion_page_total = extras, total
+                listing = self.collect("conclusions")
+                self.assertEqual((listing["total"], listing["total_kind"]), (total, kind))
+                snapshot = self.collect("snapshot")
+                self.assertEqual((snapshot["totals"]["conclusions"], snapshot["total_kinds"]["conclusions"]), (total, kind))
+        self.page_extras = {"total_kind": "estimate"}
+        self.assertEqual(self.collect("messages")["total_kind"], "estimate")
+        self.assertEqual(self.collect("snapshot")["chat"]["messages_kind"], "estimate")
+
+    def test_search_time_limit_is_explained_and_never_repeated(self):
+        # The SDK's default policy retries 5xx. Honcho 3.7 answers 504 when a
+        # search runs past DB_SEARCH_STATEMENT_TIMEOUT_MS.
+        self.client = Honcho(
+            base_url="http://honcho.invalid", environment="local", api_key="fixture-only",
+            workspace_id=WORKSPACE, http_client=self.http,
+        )
+        self.assertGreater(self.client._http.max_retries, 0)
+        for path, scope in ((f"{SESSION_ROOT}/search", "session"), (f"{ROOT}/search", "workspace")):
+            with self.subTest(scope=scope):
+                self.calls.clear()
+                self.failures = {path: 504}
+                result = self.collect("search", scope=scope, query="fixture", limit=7)
+                self.assertEqual(result["state"], "unavailable")
+                self.assertIn("time limit", result["errors"][0]["message"])
+                self.assertEqual(sum(call[1] == path for call in self.calls), 1)
+        # Hermes's cached client keeps its own policy.
+        self.assertGreater(self.client._http.max_retries, 0)
+
+    def use_per_chat_provider(self):
+        """hermes-plugin-honcho 1.3.0's config: no session strategy, and a
+        resolver that accepts only the session id."""
+        resolved = []
+
+        def resolve_session_name(session_id=None):
+            resolved.append(session_id)
+            return SESSION if session_id else None
+
+        self.config = SimpleNamespace(
+            api_key=None, base_url="http://honcho.invalid", environment="production",
+            enabled=True, host="hermes", workspace_id=WORKSPACE, timeout=None,
+            peer_name="human", ai_peer="agent", pin_peer_name=False, user_peer_aliases={},
+            runtime_peer_prefix="", a2a_sessions=True, auto_recall=True,
+            dialectic_reasoning_level="medium", dialectic_cadence=2, raw={},
+            explicitly_configured=True, resolve_session_name=resolve_session_name,
+        )
+        self.observer = "human"
+        return resolved
+
+    def test_per_chat_provider_reads_the_users_own_view(self):
+        resolved = self.use_per_chat_provider()
+        snapshot = self.collect("snapshot")
+        self.assertEqual(snapshot["errors"], [])
+        self.assertEqual(snapshot["state"], "connected")
+        self.assertEqual(snapshot["chat"]["honcho_session_id"], SESSION)
+        self.assertEqual(snapshot["chat"]["mapping_source"], "Hermes session")
+        self.assertEqual(resolved, ["fixture-hermes"])
+        config = snapshot["config"]
+        self.assertEqual(
+            {key: config[key] for key in ("session_mapping", "session_strategy", "recall_mode", "write_frequency", "save_messages", "auto_recall", "recall_level", "recall_cadence", "memory_observer", "memory_observed", "memory_view")},
+            {"session_mapping": "per-chat", "session_strategy": None, "recall_mode": None, "write_frequency": None, "save_messages": None, "auto_recall": True, "recall_level": "medium", "recall_cadence": 2, "memory_observer": "human", "memory_observed": "human", "memory_view": "self"},
+        )
+        self.assertEqual(snapshot["totals"]["conclusions"], 1)
+        for name, kwargs in (("messages", {}), ("conclusions", {}), ("context", {}), ("activity", {}), ("search", {"scope": "peer", "query": "fixture", "limit": 7})):
+            with self.subTest(collector=name):
+                result = self.collect(name, **kwargs)
+                self.assertEqual(result["errors"], [], name)
+                self.assertTrue(result["ok"], name)
+        self.assertEqual(self.collect("conclusions")["observer_id"], "human")
+        self.assertEqual(self.collect("context")["observer_peer_id"], "human")
+
+    def test_per_chat_provider_has_no_session_for_a_draft(self):
+        resolved = self.use_per_chat_provider()
+        result = plugin_api._collect_snapshot(
+            plugin_api.SnapshotRequest(cwd="/fixture/project"),
+            config_factory=lambda: self.config, client_factory=lambda _: self.client,
+            session_metadata_loader=lambda _: {},
+        )
+        self.assertIsNone(result["chat"]["honcho_session_id"])
+        self.assertIsNone(result["chat"]["mapping_source"])
+        self.assertEqual(resolved, [])
+        messages = plugin_api._collect_messages(
+            plugin_api.MessagesRequest(cwd="/fixture/project"),
+            config_factory=lambda: self.config, client_factory=lambda _: self.client,
+            session_metadata_loader=lambda _: {},
+        )
+        self.assertEqual(messages["state"], "session_unresolved")
+        self.assertEqual(resolved, [])
+
+    def explicit_conclusion_with_citations(self):
+        cited = [{**self.message, "id": f"cited-{index}"} for index in range(2)]
+        self.cited_messages = {item["id"]: item for item in cited}
+        self.conclusion = {**self.conclusion, "level": "explicit", "source_ids": None, "source_message_ids": [item["id"] for item in cited]}
+        return cited
+
+    def collect_detail(self):
+        return plugin_api._collect_conclusion_detail(
+            plugin_api.ConclusionDetailRequest(stored_session_id="fixture-hermes", conclusion_id="conclusion-fixture"),
+            config_factory=lambda: self.config, client_factory=lambda _: self.client,
+            session_metadata_loader=lambda _: {},
+        )
+
+    def test_cited_messages_are_read_exactly_when_sdk_and_server_have_them(self):
+        cited = self.explicit_conclusion_with_citations()
+        sdk_has_citations = "source_message_ids" in inspect.signature(Conclusion).parameters
+        for version, schemas, expected in (
+            ("3.8.0", None, True),
+            ("3.4.1", None, False),
+            # A main-branch build: the last release's version, the new model.
+            ("3.4.1", {"Conclusion": {"properties": {"source_message_ids": {}}}}, True),
+            ("development", None, False),
+        ):
+            with self.subTest(version=version, schemas=bool(schemas)):
+                self.calls.clear()
+                self.server_version, self.openapi_schemas = version, schemas
+                result = self.collect_detail()
+                self.assertTrue(result["ok"], result)
+                available = expected and sdk_has_citations
+                self.assertEqual(result["capabilities"]["citations"], available)
+                message_reads = [call[1] for call in self.calls if call[0] == "GET" and "/messages/" in call[1]]
+                if available:
+                    self.assertEqual([item["id"] for item in result["cited_messages"]], [item["id"] for item in cited])
+                    self.assertEqual(message_reads, [f"{SESSION_ROOT}/messages/{item['id']}" for item in cited])
+                else:
+                    self.assertEqual(result["cited_messages"], [])
+                    self.assertEqual(message_reads, [])
+
+    def test_one_missing_cited_message_keeps_the_rest(self):
+        if "source_message_ids" not in inspect.signature(Conclusion).parameters:
+            self.skipTest("honcho-ai before 2.8 drops source_message_ids")
+        cited = self.explicit_conclusion_with_citations()
+        self.server_version = "3.8.0"
+        self.failures[f"{SESSION_ROOT}/messages/{cited[0]['id']}"] = 404
+        result = self.collect_detail()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual([item["id"] for item in result["cited_messages"]], [cited[1]["id"]])
+        self.assertEqual([error["scope"] for error in result["errors"]].count("provenance.citations"), 1)
+        self.assertEqual(result["item"]["id"], "conclusion-fixture")
 
     def test_sdk_default_retry_policy_does_not_replay_ambiguous_uploads(self):
         # Use the real SDK's default retry policy, not the zero-retry fixture.

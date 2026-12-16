@@ -397,6 +397,98 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result["chat"]["cwd"], "/focused/project")
 
 
+class PerChatConfig:
+    """hermes-plugin-honcho 1.3.0's HonchoClientConfig shape (honcho.json
+    schema 2): no session strategy, sessions map, recall mode, write
+    frequency or save-messages flag, and a resolver that takes only the
+    Hermes session id."""
+
+    api_key = None
+    base_url = "http://honcho.test"
+    environment = "production"
+    enabled = True
+    host = "hermes"
+    workspace_id = "agents"
+    peer_name = "human"
+    ai_peer = "hermes"
+    auto_recall = False
+    dialectic_reasoning_level = "high"
+    dialectic_cadence = 3
+
+    @classmethod
+    def resolve_session_name(cls, session_id=None):
+        return "hermes-honcho-plugin" if session_id else None
+
+
+class ProviderCompatibilityTests(unittest.TestCase):
+    def test_per_chat_provider_resolver_receives_only_the_session_id(self):
+        # Issue #2: the 0.6.0 backend passed cwd and title keywords, which this
+        # signature rejects, and read session_strategy, which it lacks.
+        result = collect(PerChatConfig(), FakeClient())
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["chat"]["honcho_session_id"], "hermes-honcho-plugin")
+        self.assertEqual(result["chat"]["mapping_source"], "Hermes session")
+        config = result["config"]
+        self.assertEqual(config["session_mapping"], "per-chat")
+        self.assertIsNone(config["session_strategy"])
+        self.assertIsNone(config["recall_mode"])
+        self.assertIsNone(config["save_messages"])
+        self.assertIsNone(config["context_tokens"])
+        self.assertEqual((config["auto_recall"], config["recall_level"], config["recall_cadence"]), (False, "high", 3))
+        self.assertEqual((config["memory_observer"], config["memory_observed"], config["memory_view"]), ("human", "human", "self"))
+
+    def test_older_provider_settings_are_reported_unchanged(self):
+        config = collect(FakeConfig(), FakeClient())["config"]
+        self.assertEqual(
+            {key: config[key] for key in ("session_mapping", "session_strategy", "recall_mode", "write_frequency", "save_messages", "auto_recall", "recall_level", "recall_cadence", "memory_observer", "memory_view")},
+            {"session_mapping": "strategy", "session_strategy": "per-directory", "recall_mode": "hybrid", "write_frequency": "async", "save_messages": True, "auto_recall": None, "recall_level": None, "recall_cadence": None, "memory_observer": "hermes", "memory_view": "agent"},
+        )
+
+    def test_older_provider_without_ai_observation_reads_the_users_own_view(self):
+        config = FakeConfig()
+        config.ai_observe_others = False
+        self.assertEqual(plugin_api._memory_relationship(config), ("human", "human"))
+
+    def test_resolver_failure_keeps_independent_metrics(self):
+        config = PerChatConfig()
+        config.resolve_session_name = lambda session_id=None: (_ for _ in ()).throw(RuntimeError("token=secret broken resolver"))
+        result = collect(config, FakeClient())
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["totals"]["sessions"], 9)
+        self.assertIsNone(result["chat"]["honcho_session_id"])
+        self.assertEqual([error["scope"] for error in result["errors"]], ["session_name"])
+        self.assertNotIn("secret", result["errors"][0]["message"])
+
+    def test_accepted_keywords_follow_the_signature(self):
+        candidates = {"cwd": "/x", "session_id": "s"}
+        self.assertEqual(plugin_api._accepted_kwargs(lambda session_id=None: None, candidates), {"session_id": "s"})
+        self.assertEqual(plugin_api._accepted_kwargs(lambda **kwargs: None, candidates), candidates)
+
+    def test_provider_version_comes_only_from_a_well_formed_manifest(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            module = SimpleNamespace(__file__=str(Path(directory) / "client.py"))
+            self.assertIsNone(plugin_api._provider_version(module))
+            manifest = Path(directory) / "plugin.yaml"
+            manifest.write_text("name: honcho\nversion: 1.3.0\n")
+            self.assertEqual(plugin_api._provider_version(module), "1.3.0")
+            manifest.write_text("name: honcho\nversion: \"1.3.0 <script>\"\n")
+            self.assertIsNone(plugin_api._provider_version(module))
+
+    def test_page_totals_follow_the_server_kind(self):
+        self.assertEqual(plugin_api._page_total({"total": 950_040, "total_kind": "estimate"}), (950_040, "estimate"))
+        self.assertEqual(plugin_api._page_total({"total": 100_001}), (100_001, "at_least"))
+        self.assertEqual(plugin_api._page_total(FakePage(total=14)), (14, "exact"))
+        self.assertEqual(plugin_api._page_total(SimpleNamespace(total=None), 3), (3, "exact"))
+        sdk_page = SimpleNamespace(total=12, _data={"total": 12, "total_kind": "at_most"})
+        self.assertEqual(plugin_api._page_total(sdk_page), (12, "at_most"))
+
+
 class ActivityTests(unittest.TestCase):
     def test_activity_reports_available_queue_metrics_and_capability_gaps(self):
         config = FakeConfig()

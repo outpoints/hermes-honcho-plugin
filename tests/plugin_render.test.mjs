@@ -176,6 +176,9 @@ test('conclusion rows describe premises without calling them source messages', (
   assert.doesNotMatch(legacy, /Derived|premise/)
   const other = renderedText(sandbox.ConclusionRow({ conclusion: { ...conclusion, belongs_to_current_session: false } }))
   assert.match(other, /Other session/)
+  // Conclusions written straight to the API have no session, not another one.
+  const sessionless = renderedText(sandbox.ConclusionRow({ conclusion: { ...conclusion, source_session_id: null, belongs_to_current_session: false } }))
+  assert.doesNotMatch(sessionless, /Other session/)
   assert.match(source, /Premises are earlier conclusions, not source messages\./)
 })
 
@@ -825,4 +828,89 @@ test('the action bar keeps Save in view and shows every outcome', () => {
   assert.match(partial, /agent: Build a view of others On → Off Not saved/)
   assert.match(partial, /Save 2 changes/, 'unsaved changes stay available to retry after a refresh')
   assert.match(bar({ error: Object.assign(new Error('Lost.'), { outcome: 'unknown' }) }), /Outcome unknown/)
+})
+
+// ── Honcho provider 1.3.0 and Honcho 3.5 to 3.8 ─────────────────────────────
+
+test('list totals read the way Honcho says to read them', () => {
+  assert.equal(sandbox.countLabel(14, 'exact'), '14')
+  assert.equal(sandbox.countLabel(950040, 'estimate'), '≈950,000')
+  assert.equal(sandbox.countLabel(100001, 'at_least'), '100,000+')
+  assert.equal(sandbox.countLabel(151, 'at_least'), '151+')
+  assert.equal(sandbox.countLabel(40, 'at_most'), '≤40')
+  assert.equal(sandbox.countPlural(1, 'exact', 'conclusion'), '1 conclusion')
+  assert.equal(sandbox.countPlural(1, 'at_least', 'conclusion'), '1+ conclusions')
+  assert.equal(sandbox.pageCountLabel(1, 4001, 'at_least'), '4,001+')
+  assert.equal(sandbox.pageCountLabel(4001, 4001, 'at_least'), '4,001', 'the last page is exact')
+  assert.equal(sandbox.pageCountLabel(2, 38002, 'estimate'), '≈38,002')
+  assert.equal(sandbox.pageCountLabel(1, 3, undefined), '3')
+})
+
+const perChatConfig = {
+  workspace_id: 'fixture-workspace', user_peer: 'human', ai_peer: 'agent', provider_version: '1.3.0',
+  session_mapping: 'per-chat', session_strategy: null, recall_mode: null, write_frequency: null, save_messages: null,
+  auto_recall: true, recall_level: 'medium', recall_cadence: 2,
+  memory_observer: 'human', memory_observed: 'human', memory_view: 'self'
+}
+const strategyConfig = {
+  workspace_id: 'fixture-workspace', user_peer: 'human', ai_peer: 'agent', provider_version: '1.2.0',
+  session_mapping: 'strategy', session_strategy: 'per-repo', recall_mode: 'hybrid', write_frequency: 'async', save_messages: true,
+  auto_recall: null, recall_level: null, recall_cadence: null,
+  memory_observer: 'agent', memory_observed: 'human', memory_view: 'agent'
+}
+
+test('status shows each provider generation in its own terms', () => {
+  withHooks('wide')
+  const perChat = deepText(sandbox.providerRows(perChatConfig))
+  assert.match(perChat, /Memory provider honcho 1\.3\.0/)
+  assert.match(perChat, /Memory view human’s own/)
+  assert.match(perChat, /Automatic recall On · medium reasoning · every 2 turns/)
+  assert.doesNotMatch(perChat, /Recall mode|Write frequency|Save messages|Sessions/, 'session mapping lives in This chat > Mapped by')
+  assert.match(deepText(sandbox.providerRows({ ...perChatConfig, auto_recall: false })), /Off\. Hermes uses Honcho’s tools only\./)
+  const strategy = deepText(sandbox.providerRows(strategyConfig))
+  assert.match(strategy, /Memory view agent about human/)
+  assert.match(strategy, /Recall mode Hybrid/)
+  assert.match(strategy, /Save messages On/)
+  assert.doesNotMatch(strategy, /Automatic recall|One per Hermes chat/)
+})
+
+test('corrections target the provider’s own view of the user', () => {
+  const chat = { honcho_session_id: 'fixture-session' }
+  assert.deepEqual({ ...sandbox.correctionTarget({ config: perChatConfig, chat }) }, { workspace_id: 'fixture-workspace', session_id: 'fixture-session', observer_id: 'human', observed_id: 'human' })
+  assert.deepEqual({ ...sandbox.correctionTarget({ config: strategyConfig, chat }) }, { workspace_id: 'fixture-workspace', session_id: 'fixture-session', observer_id: 'agent', observed_id: 'human' })
+  // A 0.6.0 backend sends neither field: keep its AI-observer relationship.
+  const legacy = { workspace_id: 'fixture-workspace', user_peer: 'human', ai_peer: 'agent' }
+  assert.equal(sandbox.correctionTarget({ config: legacy, chat }).observer_id, 'agent')
+  assert.equal(sandbox.relationshipLabel(legacy), 'agent about human')
+})
+
+test('cited messages appear only when the server and SDK record them', () => {
+  withHooks('wide')
+  const original = sandbox.useHonchoSnapshot
+  vm.runInContext('useHonchoSnapshot = () => ({ data: { config: { ai_peer: "agent" } } })', sandbox)
+  try {
+    const message = { id: 'cited-1', content: 'I prefer short answers.', peer_id: 'human', session_id: 'fixture-session', created_at: '2026-01-01T00:00:00Z', metadata: {} }
+    const explicit = { ...conclusion, level: 'explicit', source_message_ids: ['cited-1'] }
+    const shown = deepText(sandbox.CitedMessages({ item: explicit, data: { capabilities: { citations: true }, cited_messages: [message] } }))
+    assert.match(shown, /Cited messages/)
+    assert.match(shown, /human/)
+    assert.equal(sandbox.CitedMessages({ item: explicit, data: { capabilities: { citations: false }, cited_messages: [] } }), null, 'unknown is never shown as none')
+    assert.equal(sandbox.CitedMessages({ item: { ...conclusion, source_message_ids: null }, data: { capabilities: { citations: true }, cited_messages: [] } }), null, 'derived levels cite premises, not messages')
+    assert.match(deepText(sandbox.CitedMessages({ item: { ...explicit, source_message_ids: null }, data: { capabilities: { citations: true }, cited_messages: [] } })), /No messages recorded/)
+    assert.match(deepText(sandbox.CitedMessages({ item: explicit, data: { capabilities: { citations: true }, cited_messages: [] } })), /couldn’t be read/)
+  } finally {
+    sandbox.useHonchoSnapshot = original
+  }
+})
+
+test('peer settings say provider 1.3.0 resets observation when it opens the chat', () => {
+  withHooks('wide')
+  const draft = vm.runInContext('EMPTY_SETTINGS_DRAFT', sandbox)
+  const render = perChat => deepText(sandbox.ObservationSettings({ data: settingsData(), draft, onChange() {}, disabled: false, perChat }))
+  const perChat = render(true)
+  assert.match(perChat, /sets the user and agent peers to learn only about themselves again/)
+  assert.doesNotMatch(perChat, /Hermes recalls through this view/)
+  const older = render(false)
+  assert.match(older, /Hermes recalls through this view/)
+  assert.match(older, /Hermes reads them when it opens the session/)
 })

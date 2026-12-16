@@ -163,6 +163,39 @@ function plural(count, singular, many = `${singular}s`) {
   return `${number(count, '0')} ${Number(count) === 1 ? singular : many}`
 }
 
+// Honcho list totals. From 3.6 a total past the server's count limit
+// (100,000 by default) is a lower bound, and from 3.8 each page says how to
+// read its total. The backend sends the kind, inferring it for older servers.
+const DEFAULT_COUNT_LIMIT = 100_000
+
+function roundEstimate(total) {
+  if (total < 1000) return total
+  const step = 10 ** (Math.floor(Math.log10(total)) - 2)
+  return Math.round(total / step) * step
+}
+
+function countLabel(total, kind = 'exact') {
+  const value = Number(total)
+  if (!Number.isFinite(value)) return number(total)
+  if (kind === 'estimate') return `≈${number(roundEstimate(value))}`
+  // The limit plus one means "more than the limit", as Honcho documents it.
+  if (kind === 'at_least') return `${number(value === DEFAULT_COUNT_LIMIT + 1 ? DEFAULT_COUNT_LIMIT : value)}+`
+  if (kind === 'at_most') return `≤${number(value)}`
+  return number(value)
+}
+
+function countPlural(total, kind, singular, many = `${singular}s`) {
+  const exactOne = Number(total) === 1 && (!kind || kind === 'exact')
+  return `${countLabel(total ?? 0, kind)} ${exactOne ? singular : many}`
+}
+
+// Pages come from the same total, so they are a bound too until the last page.
+function pageCountLabel(page, pages, kind) {
+  if (page < pages && kind === 'estimate') return `≈${number(pages)}`
+  if (page < pages && kind === 'at_least') return `${number(pages)}+`
+  return number(pages)
+}
+
 function formatTime(value, fallback = 'Unknown time') {
   if (!value) return fallback
   const date = new Date(value)
@@ -897,13 +930,13 @@ function ScopeToggle({ value, options, onChange, label }) {
   return jsx('div', { role: 'group', 'aria-label': label, className: 'min-w-0', children: jsx(SegmentedControl, { value, onChange, options }) })
 }
 
-function Pager({ page, pages, isFetching, onPage }) {
+function Pager({ page, pages, totalKind, isFetching, onPage }) {
   if (!pages || pages <= 1) return null
   return jsxs('div', {
     className: 'flex items-center justify-between gap-2 pt-1',
     children: [
       jsxs(Button, { variant: 'ghost', size: 'sm', disabled: page <= 1 || isFetching, onClick: () => onPage(Math.max(1, page - 1)), children: [jsx(icons.ChevronLeft, {}), 'Previous'] }),
-      jsx('span', { className: 'text-xs tabular-nums text-(--ui-text-secondary)', children: `Page ${number(page)} of ${number(pages)}` }),
+      jsx('span', { className: 'text-xs tabular-nums text-(--ui-text-secondary)', children: `Page ${number(page)} of ${pageCountLabel(page, pages, totalKind)}` }),
       jsxs(Button, { variant: 'ghost', size: 'sm', disabled: page >= pages || isFetching, onClick: () => onPage(Math.min(pages, page + 1)), children: ['Next', jsx(icons.ChevronRight, {})] })
     ]
   })
@@ -1004,9 +1037,12 @@ function SectionNav({ origin, snapshot }) {
   const layout = useLayout()
   // Only counts that match the section's default view. Conclusions span
   // scopes, so a single number would disagree with the list below it.
-  const counts = { messages: snapshot.data?.chat?.messages }
+  const counts = { messages: [snapshot.data?.chat?.messages, snapshot.data?.chat?.messages_kind] }
   const current = SECTIONS.find(section => section.id === active) || SECTIONS[0]
-  const countLabel = id => (counts[id] === null || counts[id] === undefined ? null : number(counts[id]))
+  const sectionCount = id => {
+    const [total, kind] = counts[id] || []
+    return total === null || total === undefined ? null : countLabel(total, kind || 'exact')
+  }
 
   if (layout === 'narrow') {
     return jsx('div', {
@@ -1021,7 +1057,7 @@ function SectionNav({ origin, snapshot }) {
               className: 'flex h-7 cursor-pointer items-center gap-1.5 px-1 text-[length:var(--conversation-caption-font-size)] font-medium text-foreground',
               children: [
                 current.label,
-                countLabel(current.id) ? jsx('span', { className: 'text-[0.72em] font-normal text-(--ui-text-tertiary)', children: countLabel(current.id) }) : null,
+                sectionCount(current.id) ? jsx('span', { className: 'text-[0.72em] font-normal text-(--ui-text-tertiary)', children: sectionCount(current.id) }) : null,
                 jsx(Codicon, { name: 'chevron-down', className: 'text-muted-foreground', size: '0.75rem' })
               ]
             })
@@ -1036,7 +1072,7 @@ function SectionNav({ origin, snapshot }) {
               onSelect: () => $activeTab.set(section.id),
               children: [
                 jsx('span', { className: 'min-w-0 flex-1 truncate', children: section.label }),
-                countLabel(section.id) ? jsx('span', { className: 'text-xs text-muted-foreground', children: countLabel(section.id) }) : null
+                sectionCount(section.id) ? jsx('span', { className: 'text-xs text-muted-foreground', children: sectionCount(section.id) }) : null
               ]
             }, section.id))
           })
@@ -1075,7 +1111,7 @@ function SectionNav({ origin, snapshot }) {
         onClick: () => $activeTab.set(section.id),
         children: [
           jsx('span', { className: cn('underline-offset-4 decoration-current/25', selected ? 'underline' : 'group-hover/text-tab:underline'), children: section.label }),
-          countLabel(section.id) ? jsx('span', { className: 'text-[0.72em] font-normal tabular-nums text-(--ui-text-tertiary)', children: countLabel(section.id) }) : null
+          sectionCount(section.id) ? jsx('span', { className: 'text-[0.72em] font-normal tabular-nums text-(--ui-text-tertiary)', children: sectionCount(section.id) }) : null
         ]
       }, section.id)
     })
@@ -1109,7 +1145,7 @@ function conclusionMeta(conclusion, { includeScope = true } = {}) {
     Number.isInteger(conclusion.times_derived) && conclusion.times_derived > 1 ? `Derived ${number(conclusion.times_derived)} times` : null,
     parents ? `${plural(parents, 'premise')}${conclusion.source_ids_truncated ? '+' : ''}` : null,
     formatDate(conclusion.created_at),
-    includeScope && conclusion.belongs_to_current_session === false ? 'Other session' : null
+    includeScope && conclusion.source_session_id && conclusion.belongs_to_current_session === false ? 'Other session' : null
   ].filter(Boolean)
 }
 
@@ -1146,12 +1182,28 @@ function ConclusionList({ items, selectedId, onSelect }) {
   })
 }
 
+// Whose view of the user Hermes's Honcho provider reads and writes: the AI
+// peer's (provider 1.2.0 and older) or the user's own (1.3.0 and newer, where
+// every peer observes only itself). Older backends send neither field.
+function memoryRelationship(config) {
+  const observer = config?.memory_observer ?? config?.ai_peer ?? null
+  const observed = config?.memory_observed ?? config?.user_peer ?? null
+  return { observer, observed, own: Boolean(observer) && observer === observed }
+}
+
+function relationshipLabel(config) {
+  const { observer, observed, own } = memoryRelationship(config)
+  if (!observer || !observed) return null
+  return own ? `${observed}’s own view` : `${observer} about ${observed}`
+}
+
 function correctionTarget(data) {
+  const { observer, observed } = memoryRelationship(data.config)
   return {
     workspace_id: data.config.workspace_id,
     session_id: data.chat.honcho_session_id,
-    observer_id: data.config.ai_peer,
-    observed_id: data.config.user_peer
+    observer_id: observer,
+    observed_id: observed
   }
 }
 
@@ -1380,6 +1432,40 @@ function AnswerInstructions({ scope }) {
   })
 }
 
+// Honcho 3.5 records the messages an explicit conclusion came from. Other
+// levels come from earlier conclusions (Premises), so they show nothing here.
+// Without the capability an empty list means unknown, so nothing is claimed.
+function CitedMessages({ data, item }) {
+  const snapshot = useHonchoSnapshot()
+  if (!data?.capabilities?.citations || !item) return null
+  const cited = data.cited_messages || []
+  const recorded = Array.isArray(item.source_message_ids) ? item.source_message_ids.length : 0
+  if (item.level !== 'explicit' && !recorded) return null
+  const missing = recorded - cited.length
+  return jsxs('section', {
+    className: 'space-y-1',
+    children: [
+      jsx(RegionHeading, { meta: recorded ? number(recorded) : null, children: 'Cited messages' }),
+      cited.length
+        ? jsx(MessageList, { items: cited, peers: { ai: snapshot.data?.config?.ai_peer }, grouped: false })
+        : jsx('p', {
+            className: 'text-xs leading-5 text-(--ui-text-secondary)',
+            style: PROSE,
+            children: recorded
+              ? 'Honcho recorded messages for this conclusion, but they couldn’t be read.'
+              : 'No messages recorded. Honcho records them for explicit conclusions it derives on 3.5 or newer.'
+          }),
+      cited.length && (missing > 0 || data.citations_truncated)
+        ? jsx('p', {
+            className: 'text-xs leading-5 text-(--ui-text-secondary)',
+            style: PROSE,
+            children: data.citations_truncated ? 'Showing the first ten cited messages.' : `${plural(missing, 'cited message')} couldn’t be read.`
+          })
+        : null
+    ]
+  })
+}
+
 function ConclusionInspector({ id, fallback, flags, onSelect, onClose, onCorrect, backLabel }) {
   const query = useHonchoEndpoint('/conclusion-detail', [id], { conclusion_id: id }, { enabled: Boolean(flags.conclusion_detail) })
   const heading = useRef(null)
@@ -1387,6 +1473,9 @@ function ConclusionInspector({ id, fallback, flags, onSelect, onClose, onCorrect
   const data = query.data
   const item = data?.item || fallback
   const loading = flags.conclusion_detail && query.isLoading
+  // An explicit conclusion comes from messages, not earlier conclusions. When
+  // its cited messages are shown, an empty Premises list only repeats that.
+  const fromMessages = Boolean(data?.capabilities?.citations && item?.level === 'explicit' && !data?.parents?.length)
 
   return jsxs('section', {
     'aria-label': 'Selected conclusion',
@@ -1438,7 +1527,8 @@ function ConclusionInspector({ id, fallback, flags, onSelect, onClose, onCorrect
                 ? jsxs('div', {
                     className: 'space-y-4',
                     children: [
-                      ...[['parents', 'Premises'], ['derived', 'Derived from this']].map(([key, label]) => jsxs('section', {
+                      jsx(CitedMessages, { data, item }, 'cited'),
+                      ...[['parents', 'Premises'], ['derived', 'Derived from this']].filter(([key]) => !(key === 'parents' && fromMessages)).map(([key, label]) => jsxs('section', {
                         className: 'space-y-1',
                         children: [
                           jsx(RegionHeading, { meta: data?.capabilities?.[key] ? number(data?.[key]?.length || 0) : null, children: label }),
@@ -1452,7 +1542,9 @@ function ConclusionInspector({ id, fallback, flags, onSelect, onClose, onCorrect
                       jsx('p', {
                         className: 'text-xs leading-5 text-(--ui-text-secondary)',
                         style: PROSE,
-                        children: `${data?.truncated ? 'Some links were left out. ' : ''}Premises are earlier conclusions, not source messages. One level loads at a time, up to ten each way.`
+                        children: fromMessages
+                          ? `${data?.truncated ? 'Some links were left out. ' : ''}Derived conclusions load one level at a time, up to ten.`
+                          : `${data?.truncated ? 'Some links were left out. ' : ''}Premises are earlier conclusions, not source messages. One level loads at a time, up to ten each way.`
                       })
                     ]
                   })
@@ -1499,8 +1591,9 @@ function MemorySection() {
     setSearch('')
   }
   const config = snapshot.data?.config
-  const relationship = config?.ai_peer && config?.user_peer ? `${config.ai_peer} about ${config.user_peer}` : null
+  const relationship = relationshipLabel(config)
   const total = list.data?.total ?? items.length
+  const totalKind = list.data?.total_kind || 'exact'
 
   const addFact = jsxs(Button, { variant: 'secondary', size: 'sm', disabled: !canCorrect, onClick: () => correct(null), children: [jsx(icons.Plus, {}), 'Add fact'] })
   const scopeControl = jsx(ScopeToggle, {
@@ -1544,7 +1637,7 @@ function MemorySection() {
       className: 'min-w-0 space-y-2',
       children: [
         jsx(RegionHeading, {
-          meta: search ? plural(items.length, 'match', 'matches') : [plural(total, 'conclusion'), relationship].filter(Boolean).join(' · '),
+          meta: search ? plural(items.length, 'match', 'matches') : [countPlural(total, totalKind, 'conclusion'), relationship].filter(Boolean).join(' · '),
           actions: search ? jsx(Button, { variant: 'text', size: 'inline', onClick: clearSearch, children: 'Show all' }) : null,
           children: search ? `Results for “${search}”` : scope === 'current' ? 'Conclusions from this session' : 'Conclusions from all sessions'
         }),
@@ -1560,7 +1653,7 @@ function MemorySection() {
                   : 'Honcho hasn’t drawn conclusions about this user yet.',
               action: scope === 'current' ? jsx(Button, { variant: 'secondary', size: 'sm', onClick: () => { setScope('all'); setPage(1) }, children: 'Show all sessions' }) : null
             }),
-        search ? null : jsx(Pager, { page, pages: list.data?.pages, isFetching: list.isFetching, onPage: setPage })
+        search ? null : jsx(Pager, { page, pages: list.data?.pages, totalKind, isFetching: list.isFetching, onPage: setPage })
       ]
     })
   }, `${scope}|${search}`)
@@ -2169,11 +2262,11 @@ function MessagesSection() {
             children: jsxs('div', {
               className: 'min-w-0 space-y-2',
               children: [
-                jsx(RegionHeading, { meta: plural(stored.data?.total || 0, 'message'), children: 'Saved in this session' }),
+                jsx(RegionHeading, { meta: countPlural(stored.data?.total || 0, stored.data?.total_kind, 'message'), children: 'Saved in this session' }),
                 stored.data?.items?.length
                   ? jsx(MessageList, { items: stored.data.items, peers })
                   : jsx(Empty, { icon: 'comment-discussion', title: 'No saved messages yet', description: stored.data?.errors?.[0]?.message || 'Messages appear here after Hermes saves them to Honcho.' }),
-                jsx(Pager, { page: stored.data?.page || page, pages: stored.data?.pages, isFetching: stored.isFetching, onPage: setPage })
+                jsx(Pager, { page: stored.data?.page || page, pages: stored.data?.pages, totalKind: stored.data?.total_kind, isFetching: stored.isFetching, onPage: setPage })
               ]
             })
           })
@@ -2352,7 +2445,8 @@ function ContextSection() {
   // Start from what Hermes requests for this profile, so the preview matches
   // the context Hermes receives as closely as the preview's range allows.
   const contextTokens = snapshot.data?.config?.context_tokens
-  const capped = Number.isInteger(contextTokens) && contextTokens > 0
+  const perChat = snapshot.data?.config?.session_mapping === 'per-chat'
+  const capped = !perChat && Number.isInteger(contextTokens) && contextTokens > 0
   const hermesBudget = contextBudgetFor(contextTokens)
   const budgets = [...new Set([...CONTEXT_BUDGETS, hermesBudget])].sort((a, b) => a - b)
   const [chosen, setChosen] = useState(null)
@@ -2462,9 +2556,14 @@ function ContextSection() {
       jsx('p', {
         className: 'text-xs leading-5 text-(--ui-text-secondary)',
         style: PROSE,
-        children: `Rebuilt from Honcho just now. This is what Honcho would supply today, not a record of what an earlier reply received. ${capped
-          ? `Hermes asks for up to ${plural(contextTokens, 'token')} in this profile.`
-          : `Hermes sets no limit in this profile, so it gets Honcho’s server default. ${number(MAX_CONTEXT_BUDGET)} tokens is the largest preview.`}`
+        children: perChat
+          // Provider 1.3.0 never requests session context. It adds the user's
+          // profile card at session start and, with automatic recall on,
+          // Honcho's answer about the user each turn.
+          ? 'Rebuilt from Honcho just now. This Honcho provider doesn’t add this context to Hermes chats. Hermes gets the user’s peer card when a session starts and, with automatic recall on, Honcho’s answer about the user on each turn. Use this view to see what Honcho holds for the session.'
+          : `Rebuilt from Honcho just now. This is what Honcho would supply today, not a record of what an earlier reply received. ${capped
+            ? `Hermes asks for up to ${plural(contextTokens, 'token')} in this profile.`
+            : `Hermes sets no limit in this profile, so it gets Honcho’s server default. ${number(MAX_CONTEXT_BUDGET)} tokens is the largest preview.`}`
       }),
       jsx(QueryState, {
         query,
@@ -2721,7 +2820,7 @@ function LearningSettings({ data, draft, onChange, disabled }) {
   })
 }
 
-function PeerSettings({ peer, data, draft, onChange, disabled }) {
+function PeerSettings({ peer, data, draft, onChange, disabled, perChat = false }) {
   const enabled = data.capabilities?.observation && !disabled
   return jsxs('div', {
     className: 'min-w-0',
@@ -2740,7 +2839,8 @@ function PeerSettings({ peer, data, draft, onChange, disabled }) {
         children: OBSERVATION_ROWS.map(spec => {
           const base = observationBase(peer, spec.field)
           const value = draft.observation[peer.id]?.[spec.field] || base
-          const hermesView = peer.role === 'ai' && spec.field === 'observe_others'
+          // Only older Honcho providers recall through the AI peer's view.
+          const hermesView = !perChat && peer.role === 'ai' && spec.field === 'observe_others'
           return jsx(SettingRow, {
             label: spec.label,
             description: spec.description,
@@ -2757,19 +2857,23 @@ function PeerSettings({ peer, data, draft, onChange, disabled }) {
   })
 }
 
-function ObservationSettings({ data, draft, onChange, disabled }) {
+function ObservationSettings({ data, draft, onChange, disabled, perChat = false }) {
   const peers = data.peers || []
   return jsx(SettingsGroup, {
     title: 'Peers in this session',
     meta: peers.length ? plural(peers.length, 'peer') : null,
     note: [
       data.capabilities?.observation
-        ? 'Honcho applies these to new messages right away. Hermes reads them when it opens the session.'
+        // Provider 1.3.0 sets both of its peers to observe only themselves
+        // every time it opens the chat, so changes to them don't last.
+        ? perChat
+          ? 'Honcho applies these to new messages right away. Each time Hermes opens this chat, its Honcho provider sets the user and agent peers to learn only about themselves again.'
+          : 'Honcho applies these to new messages right away. Hermes reads them when it opens the session.'
         : sharedSettingsReason(data) ? null : data.reasons?.observation,
       data.peers_truncated ? `Showing the first ${number(peers.length)} peers.` : null
     ].filter(Boolean).join(' '),
     children: peers.length
-      ? jsx('div', { className: 'min-w-0 space-y-1', children: peers.map(peer => jsx(PeerSettings, { peer, data, draft, onChange, disabled }, peer.id)) })
+      ? jsx('div', { className: 'min-w-0 space-y-1', children: peers.map(peer => jsx(PeerSettings, { peer, data, draft, onChange, disabled, perChat }, peer.id)) })
       : jsx('p', { className: 'text-xs leading-5 text-(--ui-text-secondary)', children: 'No peers to show.' })
   })
 }
@@ -2922,7 +3026,7 @@ function SettingsSection() {
   const locked = sharedSettingsReason(data)
   const groups = [
     jsx(LearningSettings, { data, draft, onChange: change, disabled: pending }, 'learning'),
-    jsx(ObservationSettings, { data, draft, onChange: change, disabled: pending }, 'observation')
+    jsx(ObservationSettings, { data, draft, onChange: change, disabled: pending, perChat: snapshot.data?.config?.session_mapping === 'per-chat' }, 'observation')
   ]
   return jsx(QueryState, {
     query,
@@ -2955,6 +3059,32 @@ function SettingsSection() {
 }
 
 // ── Status ──────────────────────────────────────────────────────────────────
+
+// Each Honcho provider generation in its own terms. Provider 1.3.0 dropped the
+// session strategy, recall mode, write frequency and save-messages settings,
+// so those rows only appear for older providers.
+function providerRows(config) {
+  if (!config) return []
+  const rows = []
+  if (config.provider_version) rows.push(jsx(DetailRow, { label: 'Memory provider', value: `honcho ${config.provider_version}`, mono: true }, 'provider'))
+  const { observer, observed, own } = memoryRelationship(config)
+  if (observer && observed) rows.push(jsx(DetailRow, { label: 'Memory view', value: own ? `${observed}’s own` : `${observer} about ${observed}` }, 'relationship'))
+  if (config.session_mapping === 'per-chat') {
+    // How sessions are mapped is in "Mapped by" under This chat.
+    const cadence = Number.isInteger(config.recall_cadence) ? (config.recall_cadence === 1 ? 'every turn' : `every ${config.recall_cadence} turns`) : null
+    const recall = config.auto_recall === false
+      ? 'Off. Hermes uses Honcho’s tools only.'
+      : config.auto_recall === true
+        ? ['On', config.recall_level ? `${config.recall_level} reasoning` : null, cadence].filter(Boolean).join(' · ')
+        : null
+    rows.push(jsx(DetailRow, { label: 'Automatic recall', value: recall }, 'recall'))
+    return rows
+  }
+  rows.push(jsx(DetailRow, { label: 'Recall mode', value: sentence(config.recall_mode) }, 'recall'))
+  rows.push(jsx(DetailRow, { label: 'Write frequency', value: sentence(config.write_frequency) }, 'write'))
+  rows.push(jsx(DetailRow, { label: 'Save messages', value: config.save_messages === true ? 'On' : config.save_messages === false ? 'Off' : null }, 'save'))
+  return rows
+}
 
 function StatusSection() {
   const layout = useLayout()
@@ -2994,7 +3124,12 @@ function StatusSection() {
                   jsx(DetailRow, { label: 'Hermes chat', value: chat?.hermes_session_id || 'New draft', mono: true }, 'chat'),
                   jsx(DetailRow, { label: 'Honcho session', value: chat?.honcho_session_id, mono: true, accent: true }, 'session'),
                   jsx(DetailRow, { label: 'Saved in Honcho', value: chat?.found === true ? 'Yes' : chat?.found === false ? 'Not yet' : 'Not checked' }, 'found'),
-                  jsx(DetailRow, { label: 'Mapped by', value: [config?.session_strategy, chat?.mapping_source].filter(Boolean).join(' · ') || null }, 'mapping'),
+                  jsx(DetailRow, {
+                    label: 'Mapped by',
+                    value: config?.session_mapping === 'per-chat'
+                      ? (chat?.honcho_session_id ? 'Hermes chat · one session per chat' : null)
+                      : [config?.session_strategy, chat?.mapping_source].filter(Boolean).join(' · ') || null
+                  }, 'mapping'),
                   jsx(DetailRow, { label: 'Last message', value: chat?.latest_message_at ? `${formatTime(chat.latest_message_at)} · ${text(chat.latest_peer_id)}` : null }, 'latest'),
                   jsx(DetailRow, { label: 'Folder', value: chat?.cwd, mono: true }, 'cwd')
                 ]
@@ -3006,9 +3141,7 @@ function StatusSection() {
                   routedVia ? jsx(DetailRow, { label: 'Read through', value: `${routedVia} (active profile)`, mono: true }, 'via') : null,
                   jsx(DetailRow, { label: 'Workspace', value: config?.workspace_id, mono: true }, 'workspace'),
                   jsx(DetailRow, { label: 'Peers', value: chat?.peers?.join(', ') || null, mono: true }, 'peers'),
-                  jsx(DetailRow, { label: 'Recall mode', value: sentence(config?.recall_mode) }, 'recall'),
-                  jsx(DetailRow, { label: 'Write frequency', value: sentence(config?.write_frequency) }, 'write'),
-                  jsx(DetailRow, { label: 'Save messages', value: config ? (config.save_messages ? 'On' : 'Off') : null }, 'save')
+                  ...providerRows(config)
                 ]
               }, 'profile'),
               jsxs(DetailGroup, {

@@ -1,5 +1,101 @@
 # Honcho compatibility verification
 
+## 0.7.0: Honcho provider 1.3.0, Honcho 3.5.0 through 3.8.0, SDK 2.8.0 through 2.11.0
+
+### Hermes's Honcho provider 1.3.0 (issue #2)
+
+Provider 1.3.0 (plastic-labs/honcho `b36280b`, `hermes-plugin-honcho/`)
+migrates `honcho.json` to schema 2. Its `HonchoClientConfig` has no
+`session_strategy`, `sessions`, `recall_mode`, `write_frequency`,
+`save_messages`, `context_tokens` or observation flags, and
+`resolve_session_name()` takes only `session_id`. The 0.6.0 backend read those
+attributes and passed `cwd` and title keywords, so every view failed with
+`'HonchoClientConfig' object has no attribute 'session_strategy'` before any
+request reached Honcho.
+
+The backend now detects the provider generation from the config object
+(`_provider_maps_per_chat` in `dashboard/plugin_api.py`), never from a version
+string, because each profile runs its own provider copy:
+
+| | 1.2.0 and older | 1.3.0 and newer |
+| --- | --- | --- |
+| Session name | `resolve_session_name(cwd, title, title source, session id, gateway key)` | `resolve_session_name(session_id)`. Drafts have none. |
+| Arguments sent | Filtered to the resolver's signature | Same |
+| Memory relationship | AI peer about the user, or the user's own view when `ai_observe_others` is off | The user's own view. Every peer joins sessions observing only itself (`observe_self()` in `session_peers.py`). |
+| Status settings | Strategy, recall mode, write frequency, save messages | `auto_recall`, `dialectic_reasoning_level`, `dialectic_cadence` |
+| Context the provider injects | `session.context()` up to `contextTokens` | None. The profile card at session start and the chat answer each turn. |
+
+The relationship applies everywhere memory is read or written: the snapshot's
+conclusion count, Memory, conclusion search and detail, Ask (the observer's
+`chat()` with `target` equal to the observer is the same as no target, per
+`src/routers/peers.py`), corrections, and Context (no `peer_perspective`,
+which Honcho reads as the target's own view). Provider 1.3.0 also resets both
+peers' session flags to observe only themselves each time it opens a chat, so
+the Settings tab says observation changes to those peers last until then.
+
+The snapshot reports `provider_version` from the provider's `plugin.yaml`,
+which holds no credentials. Settings a provider lacks are `null`, and the UI
+hides those rows.
+
+### Honcho 3.5.0 to 3.8.0
+
+| Honcho change | Plugin impact |
+| --- | --- |
+| Workspace configuration replaced on update (3.5, #1458) | None. The plugin writes session configuration only, and `update_session` still merges at 3.8.0. |
+| `Conclusion.source_message_ids`, message citations (3.5, #935) | The conclusion inspector reads the cited messages of an explicit conclusion, up to ten, through the non-creating message route in its session. Gated on SDK 2.8+ and on the `/openapi.json` `Conclusion` model, then on version 3.5.0. |
+| `Session.scopes`, `Scope.session_count`, bulk scope removal (3.5) | None. The plugin sends neither `include_*` flag. SDK 2.2 to 2.11 read records carrying the fields. |
+| Tombstone columns (3.5, 3.6) | None. Honcho filters them server-side. |
+| List totals capped at `PAGINATION_COUNT_LIMIT` (3.6, #1500) | Totals carry `total_kind`. Older servers past 100,000 are reported as `at_least` and shown as `100,000+`. |
+| Representation History (3.6, #1542) | Not shown. No plugin view matches it yet. |
+| Multi-tenancy, primary keys, queue claim triggers (3.6) | Server deployment only. |
+| `DB_SEARCH_STATEMENT_TIMEOUT_MS`, 504 on slow searches (3.7, #1637) | Message search uses a request-local client with no retries and a 15-second timeout, so a slow search is never started twice and stops before the collector's 20-second limit. A 504 is explained. |
+| `joined_at`, webhook event types, dream filters (3.7) | None. The plugin uses none of them. |
+| Peer card writes clear recorded cards (3.7, #1590) | None. The plugin never writes peer cards. |
+| `total_kind` and `next_cursor` on offset pages (3.8, #1619) | `total_kind` is read from SDK 2.11 pages, or from older SDK pages' raw response. The plugin pages by number, so `next_cursor` is unused. |
+| `organizer` workspace configuration (3.8, experimental) | None. Top-level unknown keys pass every SDK's response models, and instructions read raw JSON. |
+| Auto workspaces, ingest, conclusion graph, `GET /v3/experimental` (3.7, 3.8, experimental) | Left out on purpose until Honcho marks them stable. |
+
+SDK 2.8.0 to 2.11.0 change no call the plugin makes. 2.8 adds
+`source_message_ids`, `scopes` and `session_count`, 2.9 dreams, 2.10
+`joined_at` and dream filters, and 2.11 `total_kind`, cursor pages and the
+experimental ingest client. Their top-level response models ignore unknown
+fields, as earlier SDKs do.
+
+### Hermes 1.0 session store
+
+`hermes_state.SessionDB` keeps only the methods the plugin guide lists. Setting
+a title now records it as the user's, and `set_session_title_source` is gone.
+The plugin's own read (`resolve_session_id`, `get_session`) is unchanged, and
+the profile test seeds titles through the remaining API.
+
+### Verification
+
+- Python suite (150 tests) passes under real `honcho-ai` 2.2.0, 2.4.0, 2.5.0,
+  2.5.1 (installed), 2.7.0, 2.8.0, 2.9.0, 2.10.0 and 2.11.0, each loaded as an
+  isolated overlay through the managed Hermes launcher. JavaScript suite: 101
+  tests.
+- The profile suite runs against the real provider code for 1.1.0, 1.2.0,
+  1.3.0 (plastic-labs/honcho `b36280b`) and 1.3.1 (`0be37c2`) through
+  `HONCHO_PROVIDER_DIR`. With the 0.6.0 backend, the 1.3.0 run reproduces the
+  issue's error. With 0.7.0 all pass, with no changes needed for 1.3.1.
+- Fixtures cover 3.5 to 3.8 records (workspace `organizer` and `auto`, session
+  `scopes`, scope `session_count`, conclusion `source_message_ids`, page
+  `total_kind` and `next_cursor`), every total kind, a 504 search with the
+  SDK's default retry policy (one request), cited messages on 3.8.0, 3.4.1, a
+  main-branch schema and an unknown version, and one unreadable cited message.
+- A fresh process ran every read collector against a live 3.8.0 server through
+  the installed provider 1.2.0, once with SDK 2.5.1 and once with an SDK
+  2.11.0 overlay. A transport guard allowed only GET and POST to list, search,
+  query and representation routes, and blocked none. Every collector returned
+  `connected` with no errors. With 2.11.0 the inspector read an explicit
+  conclusion's cited message. With 2.5.1 citations were reported unavailable.
+- The same run through provider 1.3.1 on the Hermes Agent app's bundled
+  runtime (Hermes 1.0.5, SDK 2.11.0) returned `connected` from every
+  collector, with per-chat sessions, the user's own view and cited messages.
+  A chat saved before the upgrade reads `session_missing`: 1.3.1 names the
+  session from the chat ID, and the chat's messages are in its older
+  per-directory session.
+
 ## 0.6.0: session settings, Honcho 3.0.0 and newer
 
 Settings are read on every Honcho 3 server. Writes are enabled from 3.0.0,
@@ -154,6 +250,7 @@ server responses.
 | 2.5.1 | Supported | Exact non-creating `get_scope` | Parent IDs and derivation counts |
 | 2.6.0 | Supported | Exact non-creating `get_scope` | Parent IDs and derivation counts |
 | 2.7.0 | Supported | Exact non-creating `get_scope` | Parent IDs and derivation counts |
+| 2.8.0 to 2.11.0 | Supported | Exact non-creating `get_scope` | Parent IDs, derivation counts and cited message IDs |
 
 The new workbench suite runs through each real SDK's HTTP layer:
 

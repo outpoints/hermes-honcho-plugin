@@ -20,7 +20,7 @@ A focused-conversation memory workbench, not a smaller operator dashboard. Herme
 
 ## Operating Context
 
-Local and remote Hermes profiles may use different Honcho SDK versions. Per-repository mapping can put several Hermes chats in one Honcho session. Always distinguish that shared memory boundary from the current chat and from a particular model turn.
+Local and remote Hermes profiles may use different Honcho SDK versions. Each profile runs its own Honcho provider. With provider 1.2.0 and older, per-repository mapping can put several Hermes chats in one Honcho session, and memory is the AI peer's view of the user. Provider 1.3.0 maps one session per chat, and memory is the user's own view. Always distinguish the session boundary from the current chat and from a particular model turn, and show whose view is being read.
 
 ## Capabilities and Constraints
 
@@ -34,7 +34,7 @@ Local and remote Hermes profiles may use different Honcho SDK versions. Per-repo
 
 ## Brand Commitments
 
-Use Hermes's existing native controls, typography, theme, and focus behavior. Keep language plain and specific. Preserve the ownership lineage strip.
+Use Hermes's existing native controls, typography, theme, and focus behavior, so the plugin follows both the redesigned (portal) shell Desktop starts with and the classic shell. Keep language plain and specific. Preserve the ownership lineage strip.
 
 ## Evidence on Hand
 

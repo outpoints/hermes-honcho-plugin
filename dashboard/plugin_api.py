@@ -13,6 +13,7 @@ import re
 import secrets
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Literal, cast
 from urllib.parse import quote, urlsplit
 
@@ -21,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 router = APIRouter()
 
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.7.0"
 REQUEST_TIMEOUT_SECONDS = 20
 UPLOAD_TIMEOUT_SECONDS = 120
 UPLOAD_TICKET_TTL_SECONDS = 120
@@ -377,6 +378,77 @@ def _verify_existing_workspace(client: Any, workspace_id: str) -> bool:
     return True
 
 
+# ── Hermes's Honcho provider ────────────────────────────────────────────────
+#
+# Two provider generations are in use, and each profile can run either:
+#
+# - hermes-plugin-honcho 1.2.0 and older carry a session strategy, a sessions
+#   map, recall/write settings and observation flags. `resolve_session_name()`
+#   takes the chat's cwd, title, session id and gateway key. The AI peer
+#   observes the user, so memory of the user is the AI peer's view of them.
+# - 1.3.0 and newer (honcho.json schema 2) map one Honcho session to each
+#   Hermes chat, named from the Hermes session id, and `resolve_session_name()`
+#   takes only that id. Every peer observes only itself, so memory of the user
+#   is the user's own view. Recall is `auto_recall` at a reasoning level and
+#   cadence.
+#
+# Detect the generation from the config object itself, never from a version
+# string: a profile's provider is whatever its own plugins directory holds.
+
+
+def _provider_maps_per_chat(config: Any) -> bool:
+    """True for providers that map one Honcho session to each Hermes chat."""
+    return not hasattr(config, "session_strategy")
+
+
+def _accepted_kwargs(operation: Callable[..., Any], candidates: dict[str, Any]) -> dict[str, Any]:
+    """The candidates `operation` accepts, so a narrower signature never raises."""
+    try:
+        parameters = inspect.signature(operation).parameters
+    except (TypeError, ValueError):
+        return candidates
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return candidates
+    return {name: value for name, value in candidates.items() if name in parameters}
+
+
+def _resolve_session_name(
+    config: Any,
+    *,
+    cwd: str | None,
+    title: str | None,
+    title_source: str | None,
+    session_id: str | None,
+    gateway_key: str | None,
+) -> str | None:
+    """The Honcho session Hermes's provider uses for the focused chat.
+
+    An empty draft has no Hermes session id. Per-chat providers have no
+    session for it yet, and older providers must not fall back to the serve
+    process's cwd, so neither resolver is called without chat identity.
+    """
+
+    if _provider_maps_per_chat(config):
+        if not session_id:
+            return None
+        candidates: dict[str, Any] = {"session_id": session_id}
+    else:
+        if not any((cwd, title, session_id, gateway_key)) and getattr(config, "session_strategy", None) != "global":
+            return None
+        candidates = {
+            "cwd": cwd,
+            "session_title": title,
+            "session_title_source": title_source,
+            "session_id": session_id,
+            "gateway_session_key": gateway_key,
+        }
+    resolver = getattr(config, "resolve_session_name", None)
+    if not callable(resolver):
+        raise RuntimeError("Hermes's Honcho provider cannot name the chat's Honcho session.")
+    name = resolver(**_accepted_kwargs(resolver, candidates))
+    return _clean(name) if isinstance(name, str) else None
+
+
 def _mapping_source(
     config: Any,
     *,
@@ -385,20 +457,88 @@ def _mapping_source(
     title_source: str | None,
     session_id: str | None,
     gateway_key: str | None,
-) -> str:
+) -> str | None:
+    if _provider_maps_per_chat(config):
+        return "Hermes session" if session_id else None
+    strategy = getattr(config, "session_strategy", None)
     if gateway_key:
         return "gateway session"
-    if config.session_strategy == "per-session" and session_id:
+    if strategy == "per-session" and session_id:
         return "Hermes session"
-    if cwd and config.sessions.get(cwd):
+    sessions = getattr(config, "sessions", None)
+    if cwd and isinstance(sessions, dict) and sessions.get(cwd):
         return "directory override"
     if title and title_source not in {"derived", "llm"}:
         return "explicit title"
-    if config.session_strategy == "per-repo":
+    if strategy == "per-repo":
         return "Git repository"
-    if config.session_strategy in {"per-directory", "per-session"}:
+    if strategy in {"per-directory", "per-session"}:
         return "working directory"
     return "workspace"
+
+
+def _memory_relationship(config: Any) -> tuple[str | None, str | None]:
+    """(observer, observed): whose view of the user Hermes reads and writes.
+
+    Mirrors the provider's own reads. Per-chat providers read each peer's own
+    view. Older ones read the AI peer's view of the user unless observation
+    turns that off, when they also fall back to the user's own view.
+    """
+
+    user = _clean(getattr(config, "peer_name", None))
+    if _provider_maps_per_chat(config) or not getattr(config, "ai_observe_others", True):
+        return user, user
+    return _clean(getattr(config, "ai_peer", None)), user
+
+
+def _setting(value: Any) -> str | int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    cleaned = str(value).strip()
+    return cleaned[:64] or None
+
+
+def _provider_version(module: Any) -> str | None:
+    """The provider's manifest version. The manifest holds no credentials."""
+
+    try:
+        manifest = Path(module.__file__).with_name("plugin.yaml")
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if line.startswith("version:"):
+                value = line.split(":", 1)[1].strip().strip("\"'")
+                return value if re.fullmatch(r"[0-9A-Za-z.+-]{1,32}", value) else None
+    except Exception:
+        return None
+    return None
+
+
+def _provider_settings(config: Any) -> dict[str, Any]:
+    """Session mapping and recall settings in the provider's own terms.
+
+    Settings a provider does not have are None, so the UI hides them rather
+    than showing defaults the provider never applies.
+    """
+
+    per_chat = _provider_maps_per_chat(config)
+    observer, observed = _memory_relationship(config)
+    auto_recall = getattr(config, "auto_recall", None)
+    cadence = getattr(config, "dialectic_cadence", None)
+    save_messages = getattr(config, "save_messages", None)
+    return {
+        "session_mapping": "per-chat" if per_chat else "strategy",
+        "session_strategy": None if per_chat else _setting(getattr(config, "session_strategy", None)),
+        "recall_mode": None if per_chat else _setting(getattr(config, "recall_mode", None)),
+        "write_frequency": None if per_chat else _setting(getattr(config, "write_frequency", None)),
+        "save_messages": None if per_chat or save_messages is None else bool(save_messages),
+        "auto_recall": bool(auto_recall) if isinstance(auto_recall, bool) else None,
+        "recall_level": _setting(getattr(config, "dialectic_reasoning_level", None)) if per_chat else None,
+        "recall_cadence": cadence if per_chat and type(cadence) is int and cadence > 0 else None,
+        "memory_observer": observer,
+        "memory_observed": observed,
+        "memory_view": "self" if observer and observer == observed else "agent",
+    }
 
 
 def _load_hermes_session_metadata(session_id: str | None) -> dict[str, str]:
@@ -436,8 +576,40 @@ def _positive_int(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
-def _base_snapshot(request: SnapshotRequest, config: Any) -> dict[str, Any]:
-    configured = bool(config.api_key or config.base_url)
+# Honcho's default PAGINATION_COUNT_LIMIT. From 3.6.0 a list total past it is
+# a lower bound (the limit plus one), and from 3.8.0 every page says how to
+# read its total in `total_kind`.
+DEFAULT_COUNT_LIMIT = 100_000
+TOTAL_KINDS = ("exact", "estimate", "at_least", "at_most")
+
+
+def _total_kind(total: Any, declared: Any) -> str:
+    if declared in TOTAL_KINDS:
+        return str(declared)
+    # Servers before 3.8 send no kind. Past the default limit the total may be
+    # capped, and a lower bound is true on every server.
+    return "at_least" if type(total) is int and total > DEFAULT_COUNT_LIMIT else "exact"
+
+
+def _page_total(page: Any, fallback: int = 0) -> tuple[int, str]:
+    """A page's total and how to read it: an SDK page or raw list JSON."""
+
+    if isinstance(page, dict):
+        total, declared = page.get("total"), page.get("total_kind")
+    else:
+        total = getattr(page, "total", None)
+        declared = getattr(page, "total_kind", None)  # honcho-ai 2.11+
+        if declared not in TOTAL_KINDS:
+            # Older SDK pages keep the raw response, so the server's kind survives.
+            data = getattr(page, "_data", None)
+            declared = data.get("total_kind") if isinstance(data, dict) else None
+    if type(total) is not int or total < 0:
+        total = fallback
+    return total, _total_kind(total, declared)
+
+
+def _base_snapshot(request: SnapshotRequest, config: Any, provider_version: str | None = None) -> dict[str, Any]:
+    configured = bool(getattr(config, "api_key", None) or getattr(config, "base_url", None))
     return {
         "ok": False,
         "state": "checking",
@@ -447,22 +619,22 @@ def _base_snapshot(request: SnapshotRequest, config: Any) -> dict[str, Any]:
         "profile": _clean(request.profile) or "default",
         "connection_id": _clean(request.connection_id),
         "config": {
-            "enabled": bool(config.enabled),
+            "enabled": bool(getattr(config, "enabled", False)),
             "configured": configured,
-            "host": config.host,
-            "workspace_id": config.workspace_id,
-            "endpoint": _safe_endpoint(config.base_url, config.environment),
-            "session_strategy": config.session_strategy,
-            "recall_mode": config.recall_mode,
-            "save_messages": bool(config.save_messages),
-            "write_frequency": config.write_frequency,
-            "user_peer": config.peer_name,
-            "ai_peer": config.ai_peer,
+            "host": getattr(config, "host", None),
+            "workspace_id": getattr(config, "workspace_id", None),
+            "endpoint": _safe_endpoint(getattr(config, "base_url", None), getattr(config, "environment", "production")),
+            "provider_version": provider_version,
+            **_provider_settings(config),
+            "user_peer": getattr(config, "peer_name", None),
+            "ai_peer": getattr(config, "ai_peer", None),
             # Hermes's cap on the context it requests. None means Hermes sends
-            # no cap and Honcho uses its own server default.
+            # no cap and Honcho uses its own server default. Per-chat providers
+            # request no session context at all.
             "context_tokens": _positive_int(getattr(config, "context_tokens", None)),
         },
         "totals": {"sessions": None, "peers": None, "conclusions": None},
+        "total_kinds": {"sessions": None, "peers": None, "conclusions": None},
         "queue": None,
         "chat": {
             "hermes_session_id": _clean(request.stored_session_id)
@@ -472,6 +644,7 @@ def _base_snapshot(request: SnapshotRequest, config: Any) -> dict[str, Any]:
             "mapping_source": None,
             "found": None,
             "messages": None,
+            "messages_kind": None,
             "peers": [],
             "latest_message_at": None,
             "latest_peer_id": None,
@@ -560,11 +733,11 @@ def _session_handle(client: Any, session_id: str) -> Any:
     return session_class(session_id, client)
 
 
-def _sessions_total(client: Any) -> int:
+def _sessions_total(client: Any) -> tuple[int, str]:
     try:
-        return client.sessions(page=1, size=1).total
+        return _page_total(client.sessions(page=1, size=1))
     except ValidationError:
-        return int(_raw_list_page(client, _sessions_list_path(client), None).get("total") or 0)
+        return _page_total(_raw_list_page(client, _sessions_list_path(client), None))
 
 
 def _existing_session(client: Any, session_id: str) -> Any | None:
@@ -605,16 +778,14 @@ def _resolve_focused_session(
         request.session_title_source
     )
     gateway_key = _clean(request.gateway_session_key)
-    # An empty draft must not inherit the serve process's cwd from the resolver.
-    honcho_session_id = None
-    if any((cwd, title, session_id, gateway_key)) or config.session_strategy == "global":
-        honcho_session_id = config.resolve_session_name(
-            cwd=cwd,
-            session_title=title,
-            session_title_source=title_source,
-            session_id=session_id,
-            gateway_session_key=gateway_key,
-        )
+    honcho_session_id = _resolve_session_name(
+        config,
+        cwd=cwd,
+        title=title,
+        title_source=title_source,
+        session_id=session_id,
+        gateway_key=gateway_key,
+    )
     result["session_id"] = honcho_session_id
     result["mapping_source"] = _mapping_source(
         config,
@@ -977,7 +1148,7 @@ def _collect_messages(
         session_metadata_loader=session_metadata_loader,
     )
     result.update(
-        {"page": request.page, "size": request.size, "pages": 0, "total": 0, "items": []}
+        {"page": request.page, "size": request.size, "pages": 0, "total": 0, "total_kind": "exact", "items": []}
     )
     if current_session is None:
         return result
@@ -997,12 +1168,14 @@ def _collect_messages(
                 result["errors"].append(
                     {"scope": "messages.item", "message": _safe_error(exc)}
                 )
+        total, total_kind = _page_total(page, len(safe_items))
         result.update(
             {
                 "page": int(getattr(page, "page", request.page) or request.page),
                 "size": int(getattr(page, "size", request.size) or request.size),
                 "pages": int(getattr(page, "pages", 0) or 0),
-                "total": int(getattr(page, "total", len(safe_items)) or 0),
+                "total": total,
+                "total_kind": total_kind,
                 "items": safe_items,
             }
         )
@@ -1127,7 +1300,7 @@ def _collect_search(
     result, config, client, current_session = _prepare_read(
         request,
         config_factory=config_factory,
-        client_factory=client_factory,
+        client_factory=_search_client_factory(client_factory),
         session_metadata_loader=session_metadata_loader,
     )
     result.update(
@@ -1238,7 +1411,7 @@ def _collect_search(
     except Exception as exc:
         result["ok"] = False
         result["state"] = "unavailable"
-        result["errors"].append({"scope": "search", "message": _safe_error(exc)})
+        result["errors"].append({"scope": "search", "message": _search_error_message(exc)})
     return result
 
 
@@ -1340,11 +1513,13 @@ def _collect_context(
     target_id = _clean(request.target_peer) or _clean(
         getattr(config, "peer_name", None)
     )
-    observer_id = (
-        _clean(getattr(config, "ai_peer", None))
-        if getattr(config, "ai_observe_others", True)
-        else target_id
+    relationship_observer, relationship_observed = (
+        _memory_relationship(config) if config is not None else (None, None)
     )
+    # The provider's own view: the AI peer's view of the user, or each peer's
+    # own view when nobody observes anyone else.
+    self_view = bool(relationship_observer) and relationship_observer == relationship_observed
+    observer_id = target_id if self_view else _clean(getattr(config, "ai_peer", None))
     result.update(
         {
             "target_peer_id": target_id,
@@ -1429,8 +1604,11 @@ def _collect_context(
             "summary": True,
             "tokens": request.token_budget,
             "peer_target": target_id,
-            "peer_perspective": observer_id,
         }
+        # Without a perspective Honcho returns the target's own view, which is
+        # the same reading as perspective == target.
+        if observer_id != target_id:
+            context_kwargs["peer_perspective"] = observer_id
         if _supports_parameter(context_operation, "limit_to_session"):
             context_kwargs["limit_to_session"] = True
             result["capabilities"]["native_session_scope"] = True
@@ -1652,6 +1830,14 @@ def _conclusion_payload(item: Any, current_session_id: str) -> dict[str, Any]:
         type(times_derived) is not int or times_derived < 0
     ):
         raise ValueError("Honcho returned a malformed derivation count.")
+    # Honcho 3.5 citations (honcho-ai 2.8+): the messages an explicit
+    # conclusion was derived from. None for other levels, for older records,
+    # and whenever the SDK or server predates them.
+    cited = getattr(item, "source_message_ids", None)
+    if cited is not None and (
+        not isinstance(cited, list) or any(not isinstance(message_id, str) for message_id in cited)
+    ):
+        raise ValueError("Honcho returned malformed cited message IDs.")
     return {
         "id": str(item.id),
         "content": content[:MAX_MESSAGE_CONTENT_CHARS],
@@ -1663,6 +1849,8 @@ def _conclusion_payload(item: Any, current_session_id: str) -> dict[str, Any]:
         # These are parent CONCLUSION IDs, not message IDs (Honcho 3.2).
         "source_ids": source_ids[:100] if source_ids is not None else None,
         "source_ids_truncated": bool(source_ids and len(source_ids) > 100),
+        "source_message_ids": cited[:100] if cited is not None else None,
+        "source_message_ids_truncated": bool(cited and len(cited) > 100),
         "times_derived": times_derived,
         "created_at": _iso(item.created_at),
         "belongs_to_current_session": source_session == current_session_id,
@@ -1682,23 +1870,23 @@ def _collect_conclusions(
         client_factory=client_factory,
         session_metadata_loader=session_metadata_loader,
     )
+    observer_id, observed_id = _memory_relationship(config) if config is not None else (None, None)
     result.update(
         {
             "scope": request.scope,
-            "observer_id": getattr(config, "ai_peer", None),
-            "observed_id": getattr(config, "peer_name", None),
+            "observer_id": observer_id,
+            "observed_id": observed_id,
             "page": request.page,
             "size": request.size,
             "pages": 0,
             "total": 0,
+            "total_kind": "exact",
             "items": [],
         }
     )
     if current_session is None:
         return result
 
-    observer_id = _clean(getattr(config, "ai_peer", None))
-    observed_id = _clean(getattr(config, "peer_name", None))
     if not observer_id or not observed_id:
         result["ok"] = False
         result["state"] = "peer_unavailable"
@@ -1760,12 +1948,14 @@ def _collect_conclusions(
                 result["errors"].append(
                     {"scope": "conclusions.item", "message": _safe_error(exc)}
                 )
+        total, total_kind = _page_total(page, len(safe_items))
         result.update(
             {
                 "page": int(getattr(page, "page", request.page) or request.page),
                 "size": int(getattr(page, "size", request.size) or request.size),
                 "pages": int(getattr(page, "pages", 0) or 0),
-                "total": int(getattr(page, "total", len(safe_items)) or 0),
+                "total": total,
+                "total_kind": total_kind,
                 "items": safe_items,
             }
         )
@@ -1795,6 +1985,51 @@ def _isolated_client_factory(factories: dict[str, Any]) -> Callable[[Any], Any]:
     return isolated_client
 
 
+SEARCH_TIMEOUT_SECONDS = 15
+
+
+def _search_client_factory(factory: Callable[[Any], Any] | None) -> Callable[[Any], Any]:
+    """A request-local client that never repeats a search.
+
+    Honcho 3.7 bounds message search with DB_SEARCH_STATEMENT_TIMEOUT_MS
+    (60 s by default) and answers 504 past it. The SDK retries 5xx and
+    timeouts, which would start the same slow search again. The collector
+    gives up after REQUEST_TIMEOUT_SECONDS, so the SDK call stops before that
+    instead of running on in the worker thread.
+    """
+
+    if factory is None:
+        factory = _honcho_client_module().get_honcho_client
+
+    def search_client(config: Any) -> Any:
+        client = factory(config)
+        http = getattr(client, "_http", None)
+        if http is None or not hasattr(http, "max_retries"):
+            return client
+        client = copy.copy(client)
+        client._http = copy.copy(http)
+        client._http.max_retries = 0
+        client._http.timeout = SEARCH_TIMEOUT_SECONDS
+        return client
+
+    return search_client
+
+
+def _search_error_message(exc: BaseException) -> str:
+    status = getattr(exc, "status", None)
+    if status == 504:
+        return (
+            "Honcho stopped this search at its time limit (DB_SEARCH_STATEMENT_TIMEOUT_MS on the server). "
+            "Search this session, or use fewer, more specific words."
+        )
+    if not status and type(exc).__name__ in {"TimeoutError", "ReadTimeout"}:
+        return (
+            f"Honcho didn't finish this search within {SEARCH_TIMEOUT_SECONDS} seconds. "
+            "Search this session, or use fewer, more specific words."
+        )
+    return _safe_error(exc)
+
+
 def _workbench_target(request: SnapshotRequest, **factories: Any) -> tuple:
     result, config, client, session = _prepare_read(
         request, config_factory=factories.get("config_factory"),
@@ -1802,11 +2037,12 @@ def _workbench_target(request: SnapshotRequest, **factories: Any) -> tuple:
         session_metadata_loader=factories.get("session_metadata_loader"),
     )
     observer = scope = None
+    observer_id, observed_id = _memory_relationship(config) if config is not None else (None, None)
     result["target"] = {
         "workspace_id": result.get("workspace_id"),
         "session_id": result.get("session_id"),
-        "observer_id": getattr(config, "ai_peer", None),
-        "observed_id": getattr(config, "peer_name", None),
+        "observer_id": observer_id,
+        "observed_id": observed_id,
     }
     if session is not None:
         try:
@@ -1857,21 +2093,93 @@ def _collect_conclusion_search(request: ConclusionSearchRequest, **factories: An
     return result
 
 
-def _server_version(client: Any) -> tuple[int, int, int] | None:
+def _openapi_document(client: Any) -> dict[str, Any] | None:
     # Version metadata has no creating SDK helper. The selected SDK transport
     # preserves host authentication. Unknown servers never receive new flags.
     try:
         document = client._http.get("/openapi.json", timeout=3)
-        version = document.get("info", {}).get("version", "")
-        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", version)
-        return cast(tuple[int, int, int], tuple(map(int, match.groups()))) if match else None
     except Exception:
         return None
+    return document if isinstance(document, dict) else None
+
+
+def _document_version(document: dict[str, Any] | None) -> tuple[int, int, int] | None:
+    info = document.get("info") if isinstance(document, dict) else None
+    version = info.get("version", "") if isinstance(info, dict) else ""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", version) if isinstance(version, str) else None
+    return cast(tuple[int, int, int], tuple(map(int, match.groups()))) if match else None
+
+
+def _server_version(client: Any) -> tuple[int, int, int] | None:
+    return _document_version(_openapi_document(client))
 
 
 def _server_supports_evidence(client: Any) -> bool:
     version = _server_version(client)
     return bool(version and version >= (3, 2, 0))
+
+
+CITATIONS_MIN_SERVER = (3, 5, 0)
+
+
+def _server_has_citations(document: dict[str, Any] | None) -> bool:
+    """Honcho 3.5 message citations, from schema evidence first.
+
+    A server built from Honcho's main branch reports the last release while
+    carrying some of the next one, so the published model decides first.
+    """
+
+    node: Any = document
+    for key in ("components", "schemas", "Conclusion", "properties"):
+        node = node.get(key) if isinstance(node, dict) else None
+    if isinstance(node, dict) and "source_message_ids" in node:
+        return True
+    version = _document_version(document)
+    return bool(version and version >= CITATIONS_MIN_SERVER)
+
+
+def _sdk_reads_citations(client: Any) -> bool:
+    """The client's own SDK keeps `source_message_ids` (honcho-ai 2.8+)."""
+
+    package = type(client).__module__.rpartition(".")[0]
+    try:
+        conclusion = getattr(importlib.import_module(f"{package}.conclusions"), "Conclusion", None) if package else None
+        return conclusion is not None and "source_message_ids" in inspect.signature(conclusion).parameters
+    except Exception:
+        return False
+
+
+MAX_CITED_MESSAGES = 10
+
+
+def _read_cited_messages(client: Any, item: dict[str, Any], result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read an explicit conclusion's cited messages, in citation order.
+
+    Each is an exact, non-creating message read in the conclusion's own
+    session. One missing or failed message is reported, not fatal.
+    """
+
+    session_id = item.get("source_session_id")
+    cited = item.get("source_message_ids") or []
+    if not cited:
+        return []
+    if not session_id:
+        result["errors"].append({"scope": "provenance.citations", "message": "The conclusion has no session to read its cited messages from."})
+        return []
+    session = _session_handle(client, session_id)
+    get_message = getattr(session, "get_message", None)
+    if not callable(get_message):
+        raise RuntimeError("Installed honcho-ai cannot read a single message.")
+    messages = []
+    for message_id in cited[:MAX_CITED_MESSAGES]:
+        try:
+            payload = _message_payload(get_message(message_id))
+            if payload["id"] != message_id or payload["session_id"] != session_id:
+                raise ValueError("Honcho returned a different message than the one cited.")
+            messages.append(payload)
+        except Exception as exc:
+            result["errors"].append({"scope": "provenance.citations", "message": _safe_error(exc)})
+    return messages
 
 
 def _workbench_capabilities(client: Any, observer: Any, scope: Any) -> dict:
@@ -1910,7 +2218,11 @@ def _read_exact_conclusion(scope: Any, conclusion_id: str, result: dict) -> dict
 
 def _collect_conclusion_detail(request: ConclusionDetailRequest, **factories: Any) -> dict:
     result, client, _observer, scope = _workbench_target(request, **factories)
-    result.update(item=None, parents=[], derived=[], capabilities={"parents": False, "derived": False}, truncated=False)
+    result.update(
+        item=None, parents=[], derived=[], cited_messages=[],
+        capabilities={"parents": False, "derived": False, "citations": False},
+        truncated=False, citations_truncated=False,
+    )
     if scope is None:
         return result
     try:
@@ -1918,11 +2230,26 @@ def _collect_conclusion_detail(request: ConclusionDetailRequest, **factories: An
         result["item"] = item
     except Exception as exc:
         return _workbench_error(result, exc)
+    document = _openapi_document(client)
+    version = _document_version(document)
+    # Cited messages (Honcho 3.5, honcho-ai 2.8). Without both, an absent
+    # list means "unknown", never "none cited".
+    if _sdk_reads_citations(client) and _server_has_citations(document):
+        result["capabilities"]["citations"] = True
+        try:
+            result["cited_messages"] = _read_cited_messages(client, item, result)
+            result["citations_truncated"] = bool(
+                item["source_message_ids_truncated"] or len(item["source_message_ids"] or []) > MAX_CITED_MESSAGES
+            )
+        except Exception as exc:
+            result["errors"].append({"scope": "provenance.citations", "message": _safe_error(exc)})
     # Older SDKs still get a useful exact-record inspector, without invented
     # parentage. Only follow a single bounded level on known new servers.
-    if not callable(getattr(scope, "derived", None)) or not _server_supports_evidence(client):
+    if not callable(getattr(scope, "derived", None)) or not (version and version >= (3, 2, 0)):
+        if result["errors"]:
+            result["state"] = "partial"
         return result
-    result["capabilities"] = {"parents": item["source_ids"] is not None, "derived": True}
+    result["capabilities"].update(parents=item["source_ids"] is not None, derived=True)
     for parent_id in (item["source_ids"] or [])[:10]:
         try:
             result["parents"].append(_read_exact_conclusion(scope, parent_id, result))
@@ -1949,8 +2276,14 @@ def _collect_conclusion_detail(request: ConclusionDetailRequest, **factories: An
 
 def _collect_ask(request: AskRequest, **factories: Any) -> dict:
     result, client, observer, scope = _workbench_target(request, **factories)
+    target = result.get("target") or {}
+    whose = (
+        "The user's own memory"
+        if target.get("observer_id") and target.get("observer_id") == target.get("observed_id")
+        else "The configured agent's memory of the user"
+    )
     result.update(answer="", evidence=None, query=request.query, scope=request.scope,
-                  scope_explanation="Configured agent's memory of the user, limited to this Honcho session." if request.scope == "session" else "Configured agent's memory of the user across this workspace's sessions.")
+                  scope_explanation=f"{whose}, limited to this Honcho session." if request.scope == "session" else f"{whose}, across this workspace's sessions.")
     if scope is None:
         return result
     flags = _workbench_capabilities(client, observer, scope)
@@ -2686,13 +3019,15 @@ def _collect_snapshot(
     """Collect independently degradable metrics using Hermes's bound config."""
 
     started = time.monotonic()
+    provider_version = None
     if config_factory is None or client_factory is None:
         honcho = _honcho_client_module()
+        provider_version = _provider_version(honcho)
         config_factory = config_factory or cast(Callable[[], Any], honcho.HonchoClientConfig.from_global_config)
         client_factory = client_factory or cast(Callable[[Any], Any], honcho.get_honcho_client)
 
     config = config_factory()
-    result = _base_snapshot(request, config)
+    result = _base_snapshot(request, config, provider_version)
     active_profile = _clean(request.profile)
     focused_profile = _clean(request.focused_profile)
     active_connection = _clean(request.connection_id)
@@ -2727,7 +3062,7 @@ def _collect_snapshot(
         )
         result["latency_ms"] = round((time.monotonic() - started) * 1000)
         return result
-    if not config.enabled:
+    if not getattr(config, "enabled", False):
         result["state"] = "disabled"
         result["errors"].append(
             {
@@ -2778,10 +3113,15 @@ def _collect_snapshot(
             result["errors"].append({"scope": scope, "message": _safe_error(exc)})
             return None
 
+    def total(key: str, operation: Callable[[], tuple[int, str]]) -> None:
+        counted = read(key, operation)
+        if counted is not None:
+            result["totals"][key], result["total_kinds"][key] = counted
+
     # Decode inside each guarded read too. A malformed metric must not discard
     # all the independently successful reads.
-    result["totals"]["sessions"] = read("sessions", lambda: _sessions_total(client))
-    result["totals"]["peers"] = read("peers", lambda: client.peers(page=1, size=1).total)
+    total("sessions", lambda: _sessions_total(client))
+    total("peers", lambda: _page_total(client.peers(page=1, size=1)))
     result["queue"] = read("queue", lambda: _queue_payload(client.queue_status()))
 
     session_id = _clean(request.stored_session_id) or _clean(request.runtime_session_id)
@@ -2793,16 +3133,19 @@ def _collect_snapshot(
         request.session_title_source
     )
     gateway_key = _clean(request.gateway_session_key)
-    # An empty draft must not inherit the serve process's cwd from the resolver.
-    honcho_session_id = None
-    if any((cwd, title, session_id, gateway_key)) or config.session_strategy == "global":
-        honcho_session_id = config.resolve_session_name(
+    try:
+        # Local name resolution, not a Honcho read, so it is not counted as one.
+        honcho_session_id = _resolve_session_name(
+            config,
             cwd=cwd,
-            session_title=title,
-            session_title_source=title_source,
+            title=title,
+            title_source=title_source,
             session_id=session_id,
-            gateway_session_key=gateway_key,
+            gateway_key=gateway_key,
         )
+    except Exception as exc:
+        honcho_session_id = None
+        result["errors"].append({"scope": "session_name", "message": _safe_error(exc)})
     result["chat"]["honcho_session_id"] = honcho_session_id
     result["chat"]["cwd"] = cwd
     result["chat"]["mapping_source"] = _mapping_source(
@@ -2826,8 +3169,10 @@ def _collect_snapshot(
         def latest_messages() -> dict[str, Any]:
             page = current_session.messages(page=1, size=1, reverse=True)
             latest = page.items[0] if page.items else None
+            count, kind = _page_total(page)
             return {
-                "messages": page.total,
+                "messages": count,
+                "messages_kind": kind,
                 "latest_message_at": _iso(latest.created_at) if latest else None,
                 "latest_peer_id": latest.peer_id if latest else None,
             }
@@ -2842,17 +3187,12 @@ def _collect_snapshot(
         if session_peers is not None:
             result["chat"]["peers"] = sorted(session_peers)
 
-            if config.peer_name:
-                observer = session_peers.get(config.ai_peer)
-                if observer is not None:
-                    conclusions = read(
-                        "conclusions",
-                        lambda: observer.conclusions_of(config.peer_name).list(
-                            page=1, size=1
-                        ).total,
-                    )
-                    if conclusions is not None:
-                        result["totals"]["conclusions"] = conclusions
+            observer_id, observed_id = _memory_relationship(config)
+            observer = session_peers.get(observer_id) if observer_id and observed_id else None
+            if observer is not None:
+                total("conclusions", lambda: _page_total(
+                    observer.conclusions_of(observed_id).list(page=1, size=1)
+                ))
 
         result["chat"]["queue"] = read(
             "current_session.queue", lambda: _queue_payload(current_session.queue_status())

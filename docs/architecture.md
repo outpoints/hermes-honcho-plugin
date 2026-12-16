@@ -33,9 +33,14 @@ self-hosted Honcho without duplicating authentication.
    and older SDKs" below), it reads the same list endpoint as JSON.
 7. The backend reads the focused stored session's title provenance and working
    directory from that profile's state database when available.
-8. Hermes's `resolve_session_name()` chooses the Honcho session, preserving
-   per-directory, per-repository, per-session, manual override, and global
-   strategy semantics.
+8. Hermes's `resolve_session_name()` chooses the Honcho session. The backend
+   passes only the arguments the profile's provider accepts. Provider 1.2.0
+   and older keep per-directory, per-repository, per-session, manual override,
+   and global strategy semantics. Provider 1.3.0 and newer name one session per
+   Hermes chat from its session ID, so a draft has none. The provider also
+   decides whose view of the user is memory: the AI peer's (1.2.0) or the
+   user's own (1.3.0). Every read and write uses that one relationship
+   (`_memory_relationship`).
 9. A synchronous Honcho collector runs in a worker thread under an explicit
    timeout. Its home and secret scope last until that worker actually exits,
    including after an HTTP timeout or cancellation. Each collector returns
